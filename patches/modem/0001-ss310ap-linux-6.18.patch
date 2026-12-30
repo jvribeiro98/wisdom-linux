@@ -1,0 +1,469 @@
+diff --git a/drivers/misc/mcu_ipc/Makefile b/drivers/misc/mcu_ipc/Makefile
+index 5b23d99..8411bae 100644
+--- a/drivers/misc/mcu_ipc/Makefile
++++ b/drivers/misc/mcu_ipc/Makefile
+@@ -4,3 +4,5 @@
+ 
+ obj-$(CONFIG_MCU_IPC)	+= mcu_ipc.o
+ obj-$(CONFIG_SHM_IPC)	+= shm_ipc.o
++ccflags-y += -I$(srctree)/drivers/misc/ss310-include -I$(srctree)/drivers/misc/samsung/scsc/compat
++ccflags-y += -DCONFIG_SOC_EXYNOS7885 -DCONFIG_LINK_DEVICE_SHMEM -DCONFIG_UMTS_MODEM_SS310AP -DCONFIG_SEC_MODEM_SS310AP -DCONFIG_MCU_IPC -DCONFIG_CP_SECURE_BOOT
+diff --git a/drivers/misc/mcu_ipc/mcu_ipc.c b/drivers/misc/mcu_ipc/mcu_ipc.c
+index 5c78a04..3dc9522 100644
+--- a/drivers/misc/mcu_ipc/mcu_ipc.c
++++ b/drivers/misc/mcu_ipc/mcu_ipc.c
+@@ -545,10 +545,9 @@ static int mcu_ipc_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
+-static int __exit mcu_ipc_remove(struct platform_device *pdev)
++static void mcu_ipc_remove(struct platform_device *pdev)
+ {
+ 	/* TODO */
+-	return 0;
+ }
+ 
+ #ifdef CONFIG_PM
+diff --git a/drivers/misc/mcu_ipc/shm_ipc.c b/drivers/misc/mcu_ipc/shm_ipc.c
+index b1ae252..53a8ccb 100644
+--- a/drivers/misc/mcu_ipc/shm_ipc.c
++++ b/drivers/misc/mcu_ipc/shm_ipc.c
+@@ -11,6 +11,7 @@
+ */
+ 
+ #include <linux/io.h>
++#include <linux/vmalloc.h>
+ #include <linux/platform_device.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -677,12 +678,11 @@ static int shm_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
+-static int shm_remove(struct platform_device *pdev)
++static void shm_remove(struct platform_device *pdev)
+ {
+ #ifdef CONFIG_CP_RAM_LOGGING
+ 	destroy_memshare_device();
+ #endif
+-	return 0;
+ }
+ 
+ static const struct of_device_id exynos_shm_dt_match[] = {
+diff --git a/drivers/misc/modem_v1/Makefile b/drivers/misc/modem_v1/Makefile
+index 472f155..de23de0 100644
+--- a/drivers/misc/modem_v1/Makefile
++++ b/drivers/misc/modem_v1/Makefile
+@@ -1,6 +1,6 @@
+ # Makefile of modem_v1
+ 
+-EXTRA_CFLAGS += -Idrivers/misc/modem_v1 \
++ccflags-y += -Idrivers/misc/modem_v1 \
+ 		-DCONFIG_OPTION_REGION=\"$(PROJECT_REGION)\"
+ 
+ obj-y += modem_main.o modem_variation.o modem_io_device.o modem_utils.o modem_dump.o
+@@ -29,4 +29,6 @@ ifeq ($(CONFIG_RPS), y)
+ ifeq ($(CONFIG_ARGOS), y)
+ obj-y += modem_argos_notifier.o
+ endif
+-endif
+\ No newline at end of file
++endif
++ccflags-y += -I$(srctree)/drivers/misc/ss310-include -I$(srctree)/drivers/misc/samsung/scsc/compat
++ccflags-y += -DCONFIG_SOC_EXYNOS7885 -DCONFIG_LINK_DEVICE_SHMEM -DCONFIG_UMTS_MODEM_SS310AP -DCONFIG_SEC_MODEM_SS310AP -DCONFIG_MCU_IPC -DCONFIG_CP_SECURE_BOOT
+diff --git a/drivers/misc/modem_v1/link_device_hsic.h b/drivers/misc/modem_v1/link_device_hsic.h
+index c9d11d8..b67369b 100644
+--- a/drivers/misc/modem_v1/link_device_hsic.h
++++ b/drivers/misc/modem_v1/link_device_hsic.h
+@@ -96,7 +96,7 @@ struct if_usb_devdata {
+ 	struct sk_buff_head free_rx_q;
+ 	struct sk_buff_head sk_tx_q;
+ 	unsigned tx_pend;
+-	struct timespec txpend_ts;
++	struct timespec64 txpend_ts;
+ 	struct rtc_time txpend_tm;
+ 	struct usb_anchor tx_deferd_urbs;
+ 	struct net_device *ndev;
+diff --git a/drivers/misc/modem_v1/link_device_memory.h b/drivers/misc/modem_v1/link_device_memory.h
+index 9258143..0847873 100644
+--- a/drivers/misc/modem_v1/link_device_memory.h
++++ b/drivers/misc/modem_v1/link_device_memory.h
+@@ -198,7 +198,7 @@ struct mem_ipc_device {
+ 
+ struct __packed mem_snapshot {
+ 	/* Timestamp */
+-	struct timespec ts;
++	struct timespec64 ts;
+ 
+ 	/* Direction (TX or RX) */
+ 	enum direction dir;
+@@ -506,7 +506,7 @@ struct mem_link_device {
+ 	unsigned long long rx_int_disabled_time;
+ #endif /* CONFIG_LINK_DEVICE_NAPI */
+ #ifdef CONFIG_MODEM_IF_NET_GRO
+-	struct timespec flush_time;
++	struct timespec64 flush_time;
+ #endif
+ 
+ 	atomic_t forced_cp_crash;
+diff --git a/drivers/misc/modem_v1/link_device_memory_command.c b/drivers/misc/modem_v1/link_device_memory_command.c
+index e1dfa01..b739baf 100644
+--- a/drivers/misc/modem_v1/link_device_memory_command.c
++++ b/drivers/misc/modem_v1/link_device_memory_command.c
+@@ -171,7 +171,7 @@ static void cmd_crash_exit_handler(struct mem_link_device *mld)
+ 	spin_unlock_irqrestore(&ld->lock, flags);
+ 
+ 	if (timer_pending(&mc->crash_ack_timer))
+-		del_timer(&mc->crash_ack_timer);
++		timer_delete(&mc->crash_ack_timer);
+ 
+ 	if (atomic_read(&mc->forced_cp_crash))
+ 		mif_err("%s<-%s: CP_CRASH_ACK\n", ld->name, mc->name);
+diff --git a/drivers/misc/modem_v1/link_device_memory_main.c b/drivers/misc/modem_v1/link_device_memory_main.c
+index 28a64a6..c64d14b 100644
+--- a/drivers/misc/modem_v1/link_device_memory_main.c
++++ b/drivers/misc/modem_v1/link_device_memory_main.c
+@@ -808,7 +808,7 @@ static struct sk_buff *rxq_read(struct mem_link_device *mld,
+ 
+ #ifdef DEBUG_MODEM_IF
+ 	/* Record the time-stamp */
+-	getnstimeofday(&skbpriv(skb)->ts);
++	ktime_get_real_ts64(&skbpriv(skb)->ts);
+ #endif
+ 
+ 	return skb;
+@@ -1611,7 +1611,7 @@ static void mem_close_tx(struct link_device *ld)
+ 	spin_unlock_irqrestore(&ld->lock, flags);
+ 
+ 	if (timer_pending(&mc->crash_ack_timer))
+-		del_timer(&mc->crash_ack_timer);
++		timer_delete(&mc->crash_ack_timer);
+ 
+ 	stop_tx(mld);
+ 	purge_txq(mld);
+diff --git a/drivers/misc/modem_v1/link_device_memory_snapshot.c b/drivers/misc/modem_v1/link_device_memory_snapshot.c
+index dd53fa8..6627766 100644
+--- a/drivers/misc/modem_v1/link_device_memory_snapshot.c
++++ b/drivers/misc/modem_v1/link_device_memory_snapshot.c
+@@ -174,7 +174,7 @@ void msb_queue_purge(struct mst_buff_head *list)
+ static void __take_sbd_status(struct mem_link_device *mld, enum direction dir,
+ 			      struct mem_snapshot *mst)
+ {
+-	getnstimeofday(&mst->ts);
++	ktime_get_real_ts64(&mst->ts);
+ 
+ 	mst->dir = dir;
+ 
+@@ -197,7 +197,7 @@ static void __take_mem_status(struct mem_link_device *mld, enum direction dir,
+ {
+ 	int i;
+ 
+-	getnstimeofday(&mst->ts);
++	ktime_get_real_ts64(&mst->ts);
+ 
+ 	mst->dir = dir;
+ 
+diff --git a/drivers/misc/modem_v1/link_device_shmem.c b/drivers/misc/modem_v1/link_device_shmem.c
+index 5b57801..c490805 100644
+--- a/drivers/misc/modem_v1/link_device_shmem.c
++++ b/drivers/misc/modem_v1/link_device_shmem.c
+@@ -370,7 +370,7 @@ static void shmem_forced_cp_crash(struct mem_link_device *mld,
+ 	mif_set_snapshot(false);
+ 
+ 	mld->crash_reason.owner = crash_reason_owner;
+-	strlcpy(mld->crash_reason.string, crash_reason_string,
++	strscpy(mld->crash_reason.string, crash_reason_string,
+ 		CRASH_REASON_SIZE);
+ 
+ 	stop_net_ifaces(ld);
+@@ -666,7 +666,7 @@ static void cmd_crash_exit_handler(struct mem_link_device *mld)
+ 	spin_unlock_irqrestore(&mld->state_lock, flags);
+ 
+ 	if (timer_pending(&mld->crash_ack_timer))
+-		del_timer(&mld->crash_ack_timer);
++		timer_delete(&mld->crash_ack_timer);
+ 
+ 	if (atomic_read(&mld->forced_cp_crash))
+ 		mif_err("%s<-%s: CP_CRASH_ACK\n", ld->name, mc->name);
+@@ -1467,7 +1467,7 @@ static struct sk_buff *rxq_read(struct mem_link_device *mld,
+ 
+ #ifdef DEBUG_MODEM_IF
+ 	/* Record the time-stamp */
+-	getnstimeofday(&skbpriv(skb)->ts);
++	ktime_get_real_ts64(&skbpriv(skb)->ts);
+ #endif
+ 
+ 	return skb;
+@@ -2284,7 +2284,7 @@ module_param(gro_flush_time, long, 0644);
+ static void gro_flush_timer(struct link_device *ld)
+ {
+ 	struct mem_link_device *mld = to_mem_link_device(ld);
+-	struct timespec curr, diff;
++	struct timespec64 curr, diff;
+ 
+ 	if (!gro_flush_time) {
+ 		napi_gro_flush(&mld->mld_napi, false);
+@@ -2292,13 +2292,13 @@ static void gro_flush_timer(struct link_device *ld)
+ 	}
+ 
+ 	if (unlikely(mld->flush_time.tv_sec == 0)) {
+-		getnstimeofday(&mld->flush_time);
++		ktime_get_real_ts64(&mld->flush_time);
+ 	} else {
+-		getnstimeofday(&(curr));
++		ktime_get_real_ts64(&(curr));
+ 		diff = timespec_sub(curr, mld->flush_time);
+ 		if ((diff.tv_sec > 0) || (diff.tv_nsec > gro_flush_time)) {
+ 			napi_gro_flush(&mld->mld_napi, false);
+-			getnstimeofday(&mld->flush_time);
++			ktime_get_real_ts64(&mld->flush_time);
+ 		}
+ 	}
+ }
+@@ -2504,7 +2504,7 @@ static void shmem_close_tx(struct link_device *ld)
+ 	spin_unlock_irqrestore(&mld->state_lock, flags);
+ 
+ 	if (timer_pending(&mld->crash_ack_timer))
+-		del_timer(&mld->crash_ack_timer);
++		timer_delete(&mld->crash_ack_timer);
+ 
+ 	stop_net_ifaces(ld);
+ 	purge_txq(mld);
+@@ -3587,8 +3587,7 @@ struct link_device *shmem_create_link_device(struct platform_device *pdev)
+ 
+ 	tasklet_init(&mld->rx_tsk, shmem_rx_task, (unsigned long)mld);
+ 
+-	hrtimer_init(&mld->tx_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	mld->tx_timer.function = tx_timer_func;
++	hrtimer_setup(&mld->tx_timer, tx_timer_func, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 	INIT_WORK(&mld->page_reclaim_work, shmem_oom_handler_work);
+ 
+@@ -3649,9 +3648,7 @@ struct link_device *shmem_create_link_device(struct platform_device *pdev)
+ 	remap_4mb_map_to_ipc_dev(mld);
+ 
+ 	if (ld->sbd_ipc) {
+-		hrtimer_init(&mld->sbd_tx_timer,
+-				CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-		mld->sbd_tx_timer.function = sbd_tx_timer_func;
++		hrtimer_setup(&mld->sbd_tx_timer, sbd_tx_timer_func, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 		err = create_sbd_link_device(ld,
+ 				&mld->sbd_link_dev, mld->base, mld->size);
+diff --git a/drivers/misc/modem_v1/modem_ctrl_ss310ap.c b/drivers/misc/modem_v1/modem_ctrl_ss310ap.c
+index 852d688..a0f9234 100644
+--- a/drivers/misc/modem_v1/modem_ctrl_ss310ap.c
++++ b/drivers/misc/modem_v1/modem_ctrl_ss310ap.c
+@@ -30,7 +30,9 @@
+ #include "modem_utils.h"
+ #include "link_device_memory.h"
+ 
++#ifdef CONFIG_CP_PMUCAL
+ #include <soc/samsung/cal-if.h>
++#endif
+ #include <soc/samsung/exynos-modem-ctrl.h>
+ #include <linux/mcu_ipc.h>
+ 
+@@ -168,16 +170,17 @@ __setup("androidboot.revision=", console_setup);
+ static int get_system_rev(struct device_node *np)
+ {
+ 	int value, cnt, gpio_cnt;
+-	unsigned gpio_hw_rev, hw_rev = 0;
++	int gpio_hw_rev;
++	unsigned int hw_rev = 0;
+ 
+-	gpio_cnt = of_gpio_count(np);
++	gpio_cnt = of_count_phandle_with_args(np, "gpios", "#gpio-cells");
+ 	if (gpio_cnt < 0) {
+ 		mif_err("failed to get gpio_count from DT(%d)\n", gpio_cnt);
+ 		return gpio_cnt;
+ 	}
+ 
+ 	for (cnt = 0; cnt < gpio_cnt; cnt++) {
+-		gpio_hw_rev = of_get_gpio(np, cnt);
++		gpio_hw_rev = of_get_named_gpio(np, "gpios", cnt);
+ 		if (!gpio_is_valid(gpio_hw_rev)) {
+ 			mif_err("gpio_hw_rev%d: Invalied gpio\n", cnt);
+ 			return -EINVAL;
+diff --git a/drivers/misc/modem_v1/modem_io_device.c b/drivers/misc/modem_v1/modem_io_device.c
+index 7bd6f2b..041c97d 100644
+--- a/drivers/misc/modem_v1/modem_io_device.c
++++ b/drivers/misc/modem_v1/modem_io_device.c
+@@ -953,12 +953,12 @@ static ssize_t misc_write(struct file *filp, const char __user *data,
+ 	/* 64bit prevent */
+ 	unsigned int cnt = (unsigned int)count;
+ #ifdef DEBUG_MODEM_IF
+-	struct timespec ts;
++	struct timespec64 ts;
+ #endif
+ 
+ #ifdef DEBUG_MODEM_IF
+ 	/* Record the timestamp */
+-	getnstimeofday(&ts);
++	ktime_get_real_ts64(&ts);
+ #endif
+ 
+ 	if (iod->format <= IPC_RFS && iod->id == 0)
+@@ -1026,7 +1026,7 @@ static ssize_t misc_write(struct file *filp, const char __user *data,
+ 
+ #ifdef DEBUG_MODEM_IF
+ 		/* Copy the timestamp to the skb */
+-		memcpy(&skbpriv(skb)->ts, &ts, sizeof(struct timespec));
++		memcpy(&skbpriv(skb)->ts, &ts, sizeof(struct timespec64));
+ #endif
+ #ifdef DEBUG_MODEM_IF_IODEV_TX
+ 		mif_pkt(iod->id, "IOD-TX", skb);
+@@ -1202,12 +1202,12 @@ static int vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
+ 	unsigned int tailroom;
+ 	unsigned int tx_bytes;
+ #ifdef DEBUG_MODEM_IF
+-	struct timespec ts;
++	struct timespec64 ts;
+ #endif
+ 
+ #ifdef DEBUG_MODEM_IF
+ 	/* Record the timestamp */
+-	getnstimeofday(&ts);
++	ktime_get_real_ts64(&ts);
+ #endif
+ 
+ 	if (unlikely(!cp_online(mc))) {
+@@ -1260,7 +1260,7 @@ static int vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
+ 
+ #ifdef DEBUG_MODEM_IF
+ 	/* Copy the timestamp to the skb */
+-	memcpy(&skbpriv(skb_new)->ts, &ts, sizeof(struct timespec));
++	memcpy(&skbpriv(skb_new)->ts, &ts, sizeof(struct timespec64));
+ #endif
+ #if defined(DEBUG_MODEM_IF_IODEV_TX) && defined(DEBUG_MODEM_IF_PS_DATA)
+ 	mif_pkt(iod->id, "IOD-TX", skb_new);
+diff --git a/drivers/misc/modem_v1/modem_main.c b/drivers/misc/modem_v1/modem_main.c
+index 73e9ac3..b118ee7 100644
+--- a/drivers/misc/modem_v1/modem_main.c
++++ b/drivers/misc/modem_v1/modem_main.c
+@@ -39,7 +39,7 @@
+ #include <linux/wakelock.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/of_reserved_mem.h>
+-#include <linux/dma-contiguous.h>
++#include <linux/dma-map-ops.h>
+ 
+ #ifdef CONFIG_LINK_DEVICE_SHMEM
+ #include <linux/shm_ipc.h>
+diff --git a/drivers/misc/modem_v1/modem_notifier.c b/drivers/misc/modem_v1/modem_notifier.c
+index 0c2d68a..c319afc 100644
+--- a/drivers/misc/modem_v1/modem_notifier.c
++++ b/drivers/misc/modem_v1/modem_notifier.c
+@@ -12,7 +12,7 @@
+  *
+  */
+ 
+-#include <stdarg.h>
++#include <linux/stdarg.h>
+ #include <linux/string.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+diff --git a/drivers/misc/modem_v1/modem_prj.h b/drivers/misc/modem_v1/modem_prj.h
+index 2c284a8..60a5441 100644
+--- a/drivers/misc/modem_v1/modem_prj.h
++++ b/drivers/misc/modem_v1/modem_prj.h
+@@ -261,7 +261,7 @@ struct skbuff_private {
+ 	struct link_device *ld;
+ 
+ 	/* for time-stamping */
+-	struct timespec ts;
++	struct timespec64 ts;
+ 
+ 	u32 sipc_ch:8,	/* SIPC Channel Number			*/
+ 	    frm_ctrl:8,	/* Multi-framing control		*/
+diff --git a/drivers/misc/modem_v1/modem_utils.c b/drivers/misc/modem_v1/modem_utils.c
+index 6e5aa1c..b872389 100644
+--- a/drivers/misc/modem_v1/modem_utils.c
++++ b/drivers/misc/modem_v1/modem_utils.c
+@@ -12,7 +12,7 @@
+  *
+  */
+ 
+-#include <stdarg.h>
++#include <linux/stdarg.h>
+ #include <linux/string.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -89,7 +89,7 @@ static struct raw_notifier_head cp_crash_notifier;
+ 
+ struct mif_buff_mng *g_mif_buff_mng;
+ 
+-static inline void ts2utc(struct timespec *ts, struct utc_time *utc)
++static inline void ts2utc(struct timespec64 *ts, struct utc_time *utc)
+ {
+ 	struct tm tm;
+ 
+@@ -105,8 +105,8 @@ static inline void ts2utc(struct timespec *ts, struct utc_time *utc)
+ 
+ void get_utc_time(struct utc_time *utc)
+ {
+-	struct timespec ts;
+-	getnstimeofday(&ts);
++	struct timespec64 ts;
++	ktime_get_real_ts64(&ts);
+ 	ts2utc(&ts, utc);
+ }
+ 
+@@ -222,7 +222,7 @@ void _mif_com_log(enum mif_log_id id,
+ }
+ 
+ void _mif_time_log(enum mif_log_id id, struct modem_shared *msd,
+-	struct timespec epoch, const char *data, size_t len)
++	struct timespec64 epoch, const char *data, size_t len)
+ {
+ 	struct mif_time_block *block;
+ 	unsigned long int flags;
+@@ -238,7 +238,7 @@ void _mif_time_log(enum mif_log_id id, struct modem_shared *msd,
+ 
+ 	block->id = id;
+ 	block->time = get_kernel_time();
+-	memcpy(&block->epoch, &epoch, sizeof(struct timespec));
++	memcpy(&block->epoch, &epoch, sizeof(struct timespec64));
+ 
+ 	if (data)
+ 		memcpy(block->buff, data,
+@@ -585,7 +585,7 @@ __be32 ipv4str_to_be32(const char *ipv4str, size_t count)
+ 	char *next = ipstr;
+ 	int i;
+ 
+-	strlcpy(ipstr, ipv4str, ARRAY_SIZE(ipstr));
++	strscpy(ipstr, ipv4str, ARRAY_SIZE(ipstr));
+ 
+ 	for (i = 0; i < 4; i++) {
+ 		char *p;
+diff --git a/drivers/misc/modem_v1/modem_utils.h b/drivers/misc/modem_v1/modem_utils.h
+index 1cd696d..99e34cb 100644
+--- a/drivers/misc/modem_v1/modem_utils.h
++++ b/drivers/misc/modem_v1/modem_utils.h
+@@ -46,7 +46,7 @@
+ 	 - sizeof(unsigned long long))
+ #define MAX_TIM_LOG_SIZE \
+ 	(MAX_LOG_SIZE - sizeof(enum mif_log_id) \
+-	 - sizeof(unsigned long long) - sizeof(struct timespec))
++	 - sizeof(unsigned long long) - sizeof(struct timespec64))
+ 
+ enum mif_log_id {
+ 	MIF_IPC_RL2AP = 1,
+@@ -98,7 +98,7 @@ struct mif_common_block {
+ struct mif_time_block {
+ 	enum mif_log_id id;
+ 	unsigned long long time;
+-	struct timespec epoch;
++	struct timespec64 epoch;
+ 	char buff[MAX_TIM_LOG_SIZE];
+ };
+ 
+@@ -297,7 +297,7 @@ void _mif_irq_log(enum mif_log_id,
+ void _mif_com_log(enum mif_log_id,
+ 	struct modem_shared *, const char *, ...);
+ void _mif_time_log(enum mif_log_id,
+-	struct modem_shared *, struct timespec, const char *, size_t);
++	struct modem_shared *, struct timespec64, const char *, size_t);
+ 
+ static inline struct link_device *find_linkdev(struct modem_shared *msd,
+ 		enum modem_link link_type)

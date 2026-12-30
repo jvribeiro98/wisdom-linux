@@ -1,0 +1,218 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Answer the running modem and show the state of the SIM and the network.
+
+usage: wisdom-modemd --nv FILE [--seconds N]
+
+Start the modem with wisdom-modem first. FILE is the same nv_data.bin, on a
+read-only mount. The modem reads and writes it through this program; what it
+writes stays in memory and is lost at the end, nothing reaches the partition.
+
+It only asks: no calls, no messages, no settings. The IMEI, the number, the SIM
+and the cell are never printed. See docs/MODEM.md.
+"""
+import argparse
+import os
+import select
+import struct
+import sys
+import time
+
+IPC, RFS = "/dev/wisdom-modem-ipc0", "/dev/wisdom-modem-rfs0"
+CH_IPC, CH_RFS = 235, 245
+START, FLAGS, PADDING, EXT_LEN, MULTI = 0xF8, 0x07, 0x04, 0x02, 0x03
+MAX_FRAME = 2048
+GET = 2
+SIM = {0x00: "ready", 0x01: "locked, wants its PIN or PUK", 0x02: "internal error",
+       0x80: "no card", 0x81: "card error", 0x82: "ready, initialised",
+       0x83: "ready, phone book loaded"}
+REGISTRATION = {1: "not registered", 2: "registered, home network", 3: "searching",
+                4: "emergency calls only", 5: "unknown", 6: "registered, roaming"}
+DOMAIN = {2: "voice", 3: "data"}
+POWER = {1: "radio off", 2: "radio on"}
+# Group and index, then the data: SIM, power, registration of data and voice,
+# serving network. The stock radio interface layer asks for these too.
+QUERIES = ((0x0501, b""), (0x0107, b""), (0x0805, b"\xff\x03"),
+           (0x0805, b"\xff\x02"), (0x0803, b""))
+
+
+def unframe(frame, channel, parts):
+    """The payload of a SIPC5 frame; None until the last part of a long one."""
+    if len(frame) < 4 or frame[0] & ~FLAGS & 0xFF != START or frame[1] != channel:
+        raise ValueError("bad frame")
+    header, size = 4, struct.unpack_from("<H", frame, 2)[0]
+    if frame[0] & MULTI == MULTI:
+        header = 5
+    elif frame[0] & EXT_LEN:
+        header, size = 6, struct.unpack_from("<I", frame, 2)[0]
+    if not header <= size <= len(frame):
+        raise ValueError("bad frame length")
+    data = frame[header:size]
+    if header != 5:
+        return data
+    part, more = frame[4] & 0x7F, frame[4] & 0x80
+    data = parts.pop(part, b"") + data
+    if more:
+        parts[part] = data
+        return None
+    return data
+
+
+def frame(channel, data):
+    if len(data) + 4 > MAX_FRAME:
+        raise ValueError("message too long")
+    return struct.pack("<2BH", START, channel, len(data) + 4) + data
+
+
+def rfs_answer(data, nv):
+    """Serve a read or a write of the NV data, in memory."""
+    command, number = data[4:6]
+    if command not in (1, 2) or len(data) < 14:
+        return None, f"file request {command:#x}, {len(data)} bytes, not known"
+    offset, length = struct.unpack_from("<2I", data, 6)
+    ok = offset + length <= len(nv)
+    body = b""
+    if command == 1:
+        body = bytes(nv[offset:offset + length]) if ok else b""
+    else:
+        new = data[14:]
+        ok = ok and len(new) == length
+        if ok:
+            nv[offset:offset + length] = new
+    what = ("read" if command == 1 else "write") + f" {length} bytes at {offset:#x}"
+    answer = struct.pack("<B2I", ok, offset, length if ok else 0) + body
+    return (struct.pack("<I2B", len(answer) + 6, command, number) + answer,
+            what + ("" if ok else ", refused"))
+
+
+def decode(command, d):
+    """What a message says, without anything that identifies the owner."""
+    try:
+        if command == 0x0501:
+            return "sim", SIM.get(d[0], f"state {d[0]:#x}")
+        if command == 0x0107:
+            return "radio", POWER.get(d[0], f"state {d[0]:#x}")
+        if command == 0x0706:
+            return "signal", f"-{d[0]} dBm, {d[1]} of 31" if d[1] <= 31 else "none"
+        if command == 0x0701 and d[0] & 1:
+            return "bars", str(d[1])
+        if command == 0x0805:
+            return (DOMAIN.get(d[1], f"domain {d[1]}"),
+                    REGISTRATION.get(d[2], f"state {d[2]:#x}") + f", technology {d[0]:#x}")
+        if command == 0x0803:
+            plmn = d[3:9].rstrip(b"#\0 ").decode("ascii")
+            return "network", plmn if plmn.isdigit() and plmn.strip("0") else "none"
+    except (IndexError, UnicodeDecodeError):
+        pass
+    return None, None
+
+
+class Modem:
+    def __init__(self, ipc, rfs, nv, show):
+        self.ipc, self.rfs, self.nv, self.show = ipc, rfs, nv, show
+        self.parts, self.files, self.file = {}, {}, b""
+        self.sequence, self.state = 0, {}
+
+    def ask(self, command, data=b""):
+        self.sequence = self.sequence % 255 + 1
+        message = struct.pack("<H2B2BB", len(data) + 7, self.sequence, 0,
+                              command >> 8, command & 0xFF, GET) + data
+        os.write(self.ipc, frame(CH_IPC, message))
+
+    def on_ipc(self, raw):
+        data = unframe(raw, CH_IPC, self.parts)
+        if data is None:
+            return
+        if len(data) < 7 or struct.unpack_from("<H", data)[0] != len(data):
+            raise ValueError("bad message length")
+        command, kind, body = data[4] << 8 | data[5], data[6], data[7:]
+        if command == 0x8001 and len(body) >= 5:
+            code = struct.unpack_from("<H", body, 3)[0]
+            if code != 0x8000:
+                self.show(f"{body[0] << 8 | body[1]:#06x} refused, code {code:#06x}")
+            return
+        name, value = decode(command, body)
+        if name is None:
+            self.show(f"message {command:#06x} type {kind}, {len(body)} bytes")
+        elif self.state.get(name) != value:
+            self.state[name] = value
+            self.show(f"{name}: {value}")
+
+    def on_rfs(self, raw):
+        """A file request goes on over as many frames as its length needs."""
+        self.file += unframe(raw, CH_RFS, self.files) or b""
+        while len(self.file) >= 6:
+            size = struct.unpack_from("<I", self.file)[0]
+            if not 6 <= size <= len(self.nv) + 14:
+                self.file = b""
+                raise ValueError(f"bad file request length {size:#x}")
+            if len(self.file) < size:
+                return
+            data, self.file = self.file[:size], self.file[size:]
+            answer, what = rfs_answer(data, self.nv)
+            self.show(what)
+            step = MAX_FRAME - 4
+            for i in range(0, len(answer or b""), step):
+                self.send_rfs(frame(CH_RFS, answer[i:i + step]))
+
+    def send_rfs(self, raw):
+        for _ in range(200):
+            try:
+                os.write(self.rfs, raw)
+                return
+            except BlockingIOError:     # 16 frames wait already
+                time.sleep(0.01)
+        raise ValueError("the modem does not take the file answer")
+
+
+def run(modem, seconds):
+    poll = select.poll()
+    poll.register(modem.ipc, select.POLLIN)
+    poll.register(modem.rfs, select.POLLIN)
+    end, next_ask = time.monotonic() + seconds, time.monotonic() + 3
+    while time.monotonic() < end:
+        for fd, events in poll.poll(500):
+            if events & (select.POLLERR | select.POLLHUP):
+                raise ValueError("the modem stopped")
+            try:
+                raw = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            try:
+                (modem.on_ipc if fd == modem.ipc else modem.on_rfs)(raw)
+            except ValueError as e:
+                modem.show(str(e))
+        if time.monotonic() >= next_ask:
+            next_ask = time.monotonic() + 15
+            for command, data in QUERIES:
+                modem.ask(command, data)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--nv", required=True, help="nv_data.bin, on a read-only mount")
+    p.add_argument("--seconds", type=float, default=float("inf"))
+    a = p.parse_args()
+    began = time.monotonic()
+
+    def show(text):
+        print(f"{time.monotonic() - began:7.2f} {text}", flush=True)
+
+    try:
+        with open(a.nv, "rb") as f:
+            if not os.fstatvfs(f.fileno()).f_flag & os.ST_RDONLY:
+                raise ValueError(f"{a.nv} is on a writable mount, use: mount -o ro,noload")
+            nv = bytearray(f.read())
+        flags = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC
+        modem = Modem(os.open(IPC, flags), os.open(RFS, flags), nv, show)
+        run(modem, a.seconds)
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError) as e:
+        sys.exit(f"wisdom-modemd: {e} (see dmesg)")
+    print("\n".join(["", "state:"] + [f"  {k}: {v}" for k, v in modem.state.items()]))
+
+
+if __name__ == "__main__":
+    main()

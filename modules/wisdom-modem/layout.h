@@ -20,12 +20,15 @@
 #define WM_TX_TAIL	28
 #define WM_RX_HEAD	32
 #define WM_RX_TAIL	36
+#define WM_CLOCKS	40	/* clock table, after the indexes */
+#define WM_ETDAC	0x7f8	/* the last 8 bytes before the descriptors */
 #define WM_TX_BUF	0x3000
 #define WM_TX_SIZE	2084864
 #define WM_RX_BUF	0x200000
 #define WM_RX_SIZE	0x200000
 
 #define WM_DESC		0x800
+#define WM_RBPS		(WM_DESC + sizeof(struct wm_global_desc))
 #define WM_BUFFERS	0x10000
 #define WM_MAX_CHANNELS	32
 #define WM_SIGNAL	0x81	/* interrupt valid, data sent */

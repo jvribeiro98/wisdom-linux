@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Start the SS310AP modem of the Exynos 7885/7904, up to CP_START.
+ * Start the SS310AP modem of the Exynos 7885/7904 and exchange its messages.
  *
  * The program wisdom-modem copies the firmware here, this driver has EL3 check
  * its signature and releases the modem, and the two then agree on the shared
  * memory. The sequence, registers and messages are those of
  * drivers/misc/modem_v1, mcu_ipc and cal-if of Samsung's kernel. Nothing here
- * touches a partition, and there are no calls, SMS or data yet: the modem is
- * not told that a radio interface layer is ready (INIT_END).
+ * touches a partition, and there is no packet data yet.
+ *
+ * Each open channel passes whole SIPC5 frames, one for each read or write. The
+ * modem learns that someone answers it (INIT_END) when all of them are open.
  *
  * A modem that runs cannot be stopped safely, so the module then stays loaded
  * and only a reboot starts it again.
@@ -23,6 +25,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/poll.h>
 #include <linux/regmap.h>
 #include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/uaccess.h>
@@ -62,8 +65,9 @@
 #define MSG_VALID	0x80
 #define MSG_CMD		0x40
 #define MSG_CMD_MASK	0x3f
-#define MSG_SEND_RAW	0x01
+#define MSG_SEND	0x01
 #define CMD_INIT_START	0x01
+#define CMD_INIT_END	0x02
 #define CMD_CRASH_RESET	0x07
 #define CMD_PHONE_START	0x08
 #define CMD_CRASH_EXIT	0x09
@@ -93,6 +97,11 @@
 #define SMC_CP_WRITE	4
 #define SMC_CP_NOT_WORKING 11
 #define SMC_SSS_CLK	0x82001011
+#define SMC_CMD_REG	((unsigned long)-101)
+#define SMC_REG_READ(a)	((0x3UL << 30) | ((a) >> 2))
+#define ETDAC_FUSE	0x1000902c
+#define ETDAC_MASK	0x1fff
+#define ETDAC_MAGIC	0xedac
 enum { CTRL_S, CTRL_NS };
 #define CTRL_NS_PWRON		BIT(1)
 #define CTRL_NS_ACTIVE_CLR	BIT(6)
@@ -111,6 +120,24 @@ static const char * const state_names[] = {
 	"offline", "prepared", "booting", "online", "crashed"
 };
 
+/* The channels that user space can open, by link ID */
+static const struct {
+	const char *name;
+	u8 id;
+} wm_nodes[] = {
+	{ "wisdom-modem-ipc0", 1 },
+	{ "wisdom-modem-rfs0", 3 },
+};
+
+struct wm;
+struct wm_node {
+	struct wm *wm;
+	struct miscdevice misc;
+	u8 id;
+	bool open;
+	struct mutex rx, tx;
+};
+
 struct wm {
 	struct device *dev;
 	void __iomem *mbox;
@@ -124,6 +151,8 @@ struct wm {
 	wait_queue_head_t wait;
 	enum wm_state state;
 	DECLARE_KFIFO(msgs, u32, 16);
+	struct wm_node node[ARRAY_SIZE(wm_nodes)];
+	bool init_end;
 };
 
 static u32 mbox_read(struct wm *wm, int n)
@@ -218,6 +247,52 @@ static irqreturn_t mbox_irq(int irq, void *data)
 	return IRQ_WAKE_THREAD;
 }
 
+/* Ring indexes: all UL read, UL write, DL read, then all DL write */
+static u16 *ring_index(struct wm *wm, int id, int dir, bool write)
+{
+	return (u16 *)(wm->ipc + WM_RBPS) + WM_NUM_CHANNELS * (2 * dir + write) + id;
+}
+
+static int ring_get(struct wm *wm, int id, int dir, u32 *rp, u32 *wp)
+{
+	*rp = READ_ONCE(*ring_index(wm, id, dir, false));
+	*wp = READ_ONCE(*ring_index(wm, id, dir, true));
+	return max(*rp, *wp) < wm_channels[id].len[dir] ? 0 : -EPROTO;
+}
+
+/* The buffer and the size word of a slot */
+static void *ring_slot(struct wm *wm, int id, int dir, u32 n, u32 **size)
+{
+	struct wm_global_desc *g = wm->ipc + WM_DESC;
+	u32 *addr = wm->ipc + (dir == WM_UL ? g->ch[id].ul_sbdv : g->ch[id].dl_sbdv);
+	u32 buff = WM_BUFFERS;
+	int i;
+
+	*size = addr + wm_channels[id].len[dir] + n;
+	/* computed, not read back from memory that the modem can write */
+	for (i = 0; i < id; i++)
+		buff += (wm_channels[i].len[WM_UL] + wm_channels[i].len[WM_DL]) *
+			wm_channels[i].size;
+	if (dir == WM_DL)
+		buff += wm_channels[id].len[WM_UL] * wm_channels[id].size;
+	return wm->ipc + buff + n * wm_channels[id].size;
+}
+
+/* Drop what arrives on channels that nobody reads, as the modem would stall. */
+static void drain_unused(struct wm *wm)
+{
+	u32 rp, wp;
+	int id, i;
+
+	for (id = 0; id < WM_NUM_CHANNELS; id++) {
+		for (i = 0; i < ARRAY_SIZE(wm->node); i++)
+			if (wm->node[i].id == id)
+				break;
+		if (i == ARRAY_SIZE(wm->node) && !ring_get(wm, id, WM_DL, &rp, &wp))
+			WRITE_ONCE(*ring_index(wm, id, WM_DL, false), wp);
+	}
+}
+
 static void handle_cmd(struct wm *wm, u32 cmd)
 {
 	enum wm_state state = READ_ONCE(wm->state);
@@ -234,7 +309,9 @@ static void handle_cmd(struct wm *wm, u32 cmd)
 		dev_info(wm->dev, "INIT_START, answered PIF_INIT_DONE\n");
 		break;
 	case CMD_PHONE_START:
-		/* Comes again and again until INIT_END, which is not sent. */
+		/* Comes again and again until INIT_END. */
+		if (state == ONLINE && READ_ONCE(wm->init_end))
+			send_msg(wm, MSG_CMD | CMD_INIT_END);
 		if (state != BOOTING)
 			break;
 		*ipc32(wm, WM_ACCESS) = 0;
@@ -266,6 +343,8 @@ static irqreturn_t mbox_thread(int irq, void *data)
 	while (kfifo_get(&wm->msgs, &msg))
 		if ((msg & (MSG_VALID | MSG_CMD)) == (MSG_VALID | MSG_CMD))
 			handle_cmd(wm, msg & MSG_CMD_MASK);
+	if (READ_ONCE(wm->state) == ONLINE)
+		drain_unused(wm);
 	wake_up_all(&wm->wait);
 	return IRQ_HANDLED;
 }
@@ -450,7 +529,7 @@ static int wm_xchg(struct wm *wm, struct wm_xchg *x)
 	ring_copy(wm->ipc + WM_TX_BUF, WM_TX_SIZE, in, f, FRAME_LEN, true);
 	mb();
 	WRITE_ONCE(*ipc32(wm, WM_TX_HEAD), (in + FRAME_LEN) % WM_TX_SIZE);
-	send_msg(wm, MSG_SEND_RAW);
+	send_msg(wm, MSG_SEND);
 
 	left = wait_event_interruptible_timeout(wm->wait,
 			READ_ONCE(wm->state) != BOOTING ||
@@ -528,6 +607,209 @@ static const struct file_operations wm_fops = {
 	.llseek = default_llseek,
 };
 
+/*
+ * What the modem may ask for by index, in kHz: the clocks of the two CPU
+ * clusters, the memory and the bus. As the stock kernel sent them; the
+ * requests themselves are not served.
+ */
+static const u32 clocks_cl0[] = {
+	208000, 312000, 520000, 728000, 936000, 1144000, 1352000, 1560000, 1664000,
+	1768000, 1872000, 1976000, 2080000, 2184000, 2288000, 2392000, 2496000,
+};
+static const u32 clocks_cl1[] = {
+	208000, 343000, 449000, 546000, 676000, 757000, 839000, 902000, 1014000,
+	1144000, 1248000, 1352000, 1482000, 1586000, 1690000, 1794000, 1898000,
+	2002000,
+};
+static const u32 clocks_mif[] = {
+	420000, 546000, 676000, 845000, 1014000, 1352000, 1539000, 1794000, 2002000,
+	2093000,
+};
+static const u32 clocks_int[] = { 107000, 133000, 267000, 333000, 533000 };
+
+static int wm_init_end(struct wm *wm)
+{
+	static const struct {
+		char name[4];
+		const u32 *khz;
+		u32 count;
+	} tables[] = {
+		{ "CL0", clocks_cl0, ARRAY_SIZE(clocks_cl0) },
+		{ "CL1", clocks_cl1, ARRAY_SIZE(clocks_cl1) },
+		{ "MIF", clocks_mif, ARRAY_SIZE(clocks_mif) },
+		{ "INT", clocks_int, ARRAY_SIZE(clocks_int) },
+	};
+	u32 *info = ipc32(wm, WM_CLOCKS + 8), *khz = info + 2 * ARRAY_SIZE(tables);
+	struct arm_smccc_res res;
+	int i;
+
+	/* The calibration of the envelope tracker, for the power amplifier */
+	arm_smccc_smc(SMC_CMD_REG, SMC_REG_READ(ETDAC_FUSE), 0, 0, 0, 0, 0, 0, &res);
+	if (res.a0 || !(res.a2 & ETDAC_MASK)) {
+		dev_err(wm->dev, "cannot read the ETDAC fuse: %ld\n", (long)res.a0);
+		return -EIO;
+	}
+	*ipc32(wm, WM_ETDAC) = ETDAC_MAGIC;
+	*ipc32(wm, WM_ETDAC + 4) = res.a2 & ETDAC_MASK;
+
+	memcpy(wm->ipc + WM_CLOCKS, "CT0", 4);
+	*ipc32(wm, WM_CLOCKS + 4) = ARRAY_SIZE(tables);
+	for (i = 0; i < ARRAY_SIZE(tables); i++) {
+		memcpy(info + 2 * i, tables[i].name, 4);
+		info[2 * i + 1] = tables[i].count;
+		memcpy(khz, tables[i].khz, tables[i].count * sizeof(*khz));
+		khz += tables[i].count;
+	}
+	WRITE_ONCE(wm->init_end, true);
+	send_msg(wm, MSG_CMD | CMD_INIT_END);
+	dev_info(wm->dev, "INIT_END, ETDAC %#lx\n", res.a2 & ETDAC_MASK);
+	return 0;
+}
+
+static struct wm_node *to_node(struct file *file)
+{
+	return container_of(file->private_data, struct wm_node, misc);
+}
+
+static int node_open(struct inode *inode, struct file *file)
+{
+	struct wm_node *node = to_node(file);
+	struct wm *wm = node->wm;
+	int i, ret = 0;
+
+	guard(mutex)(&wm->lock);
+	if (READ_ONCE(wm->state) != ONLINE)
+		return -ENODEV;
+	if (node->open)
+		return -EBUSY;
+	node->open = true;
+	for (i = 0; i < ARRAY_SIZE(wm->node); i++)
+		if (!wm->node[i].open)
+			return 0;
+	if (!wm->init_end)
+		ret = wm_init_end(wm);
+	if (ret)
+		node->open = false;
+	return ret;
+}
+
+static int node_release(struct inode *inode, struct file *file)
+{
+	struct wm_node *node = to_node(file);
+
+	guard(mutex)(&node->wm->lock);
+	node->open = false;
+	return 0;
+}
+
+/* Whether a read has something to return, an error included */
+static bool node_readable(struct wm_node *node)
+{
+	u32 rp, wp;
+
+	return READ_ONCE(node->wm->state) != ONLINE ||
+	       ring_get(node->wm, node->id, WM_DL, &rp, &wp) || rp != wp;
+}
+
+static ssize_t node_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+	struct wm_node *node = to_node(file);
+	struct wm *wm = node->wm;
+	u32 rp, wp, len, *size;
+	void *data;
+	int ret;
+
+	if (!(file->f_flags & O_NONBLOCK)) {
+		ret = wait_event_interruptible(wm->wait, node_readable(node));
+		if (ret)
+			return ret;
+	}
+	guard(mutex)(&node->rx);
+	if (READ_ONCE(wm->state) != ONLINE)
+		return -EIO;
+	ret = ring_get(wm, node->id, WM_DL, &rp, &wp);
+	if (ret)
+		return ret;
+	if (rp == wp)
+		return -EAGAIN;
+	rmb();	/* the index before the data */
+	data = ring_slot(wm, node->id, WM_DL, rp, &size);
+	len = READ_ONCE(*size) & 0xffff;
+	if (len > wm_channels[node->id].size)
+		return -EPROTO;
+	if (len > count)
+		return -EMSGSIZE;
+	if (copy_to_user(buf, data, len))
+		return -EFAULT;
+	mb();
+	WRITE_ONCE(*ring_index(wm, node->id, WM_DL, false),
+		   (rp + 1) % wm_channels[node->id].len[WM_DL]);
+	return len;
+}
+
+static ssize_t node_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+{
+	struct wm_node *node = to_node(file);
+	const struct wm_channel *c = &wm_channels[node->id];
+	struct wm *wm = node->wm;
+	u32 rp, wp, *size;
+	void *data;
+	u8 *frame;
+	int ret;
+
+	if (count < 4 || count > c->size)
+		return -EMSGSIZE;
+	frame = memdup_user(buf, count);
+	if (IS_ERR(frame))
+		return PTR_ERR(frame);
+	ret = -EINVAL;
+	if ((frame[0] & ~SIPC5_FLAGS) != SIPC5_START || frame[1] != c->ch ||
+	    (frame[2] | frame[3] << 8) != count)
+		goto out;
+
+	scoped_guard(mutex, &node->tx) {
+		ret = -EIO;
+		if (READ_ONCE(wm->state) != ONLINE || !wm->init_end)
+			break;
+		ret = ring_get(wm, node->id, WM_UL, &rp, &wp);
+		if (ret)
+			break;
+		ret = -EAGAIN;
+		if ((wp + 1) % c->len[WM_UL] == rp)
+			break;
+		data = ring_slot(wm, node->id, WM_UL, wp, &size);
+		memcpy(data, frame, count);
+		*size = count;
+		mb();
+		WRITE_ONCE(*ring_index(wm, node->id, WM_UL, true), (wp + 1) % c->len[WM_UL]);
+		send_msg(wm, MSG_SEND);
+		ret = count;
+	}
+out:
+	kfree(frame);
+	return ret;
+}
+
+static __poll_t node_poll(struct file *file, poll_table *table)
+{
+	struct wm_node *node = to_node(file);
+
+	poll_wait(file, &node->wm->wait, table);
+	if (READ_ONCE(node->wm->state) != ONLINE)
+		return EPOLLERR | EPOLLHUP;
+	return EPOLLOUT | EPOLLWRNORM |
+	       (node_readable(node) ? EPOLLIN | EPOLLRDNORM : 0);
+}
+
+static const struct file_operations node_fops = {
+	.owner = THIS_MODULE,
+	.open = node_open,
+	.release = node_release,
+	.read = node_read,
+	.write = node_write,
+	.poll = node_poll,
+};
+
 static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct wm *wm = dev_get_drvdata(dev);
@@ -545,7 +827,7 @@ static int wm_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct resource *res;
 	struct wm *wm;
-	int irq, ret;
+	int irq, ret, i;
 
 	wm = devm_kzalloc(dev, sizeof(*wm), GFP_KERNEL);
 	if (!wm)
@@ -600,13 +882,40 @@ static int wm_probe(struct platform_device *pdev)
 	wm->misc.fops = &wm_fops;
 	wm->misc.mode = 0600;
 	wm->misc.parent = dev;
-	return misc_register(&wm->misc);
+	ret = misc_register(&wm->misc);
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(wm->node); i++) {
+		struct wm_node *node = &wm->node[i];
+
+		node->wm = wm;
+		node->id = wm_nodes[i].id;
+		mutex_init(&node->rx);
+		mutex_init(&node->tx);
+		node->misc.minor = MISC_DYNAMIC_MINOR;
+		node->misc.name = wm_nodes[i].name;
+		node->misc.fops = &node_fops;
+		node->misc.mode = 0600;
+		node->misc.parent = dev;
+		ret = misc_register(&node->misc);
+		if (ret)
+			goto unregister;
+	}
+	return 0;
+unregister:
+	while (i--)
+		misc_deregister(&wm->node[i].misc);
+	misc_deregister(&wm->misc);
+	return ret;
 }
 
 static void wm_remove(struct platform_device *pdev)
 {
 	struct wm *wm = platform_get_drvdata(pdev);
+	int i;
 
+	for (i = 0; i < ARRAY_SIZE(wm->node); i++)
+		misc_deregister(&wm->node[i].misc);
 	misc_deregister(&wm->misc);
 }
 

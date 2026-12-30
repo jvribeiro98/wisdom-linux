@@ -32,7 +32,7 @@ feito está em [PROGRESS.md](PROGRESS.md).
 
 Modem (Shannon), em etapas: partida até `CP_START`, SIM e sinal, dados móveis,
 SMS e voz. As três primeiras funcionam no aparelho,
-em 3G e 4G. O recebimento de SMS está confirmado só em 2G. Ver
+em 3G e 4G. O recebimento de SMS está confirmado em 2G e 3G. Ver
 [MODEM.md](MODEM.md).
 
 ## Fora de escopo

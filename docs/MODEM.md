@@ -2,7 +2,7 @@
 
 > **Estado atual:** o modem liga, lê o chip, registra na rede, informa operadora
 > e sinal e conecta à internet móvel `[CONFIRMADO]` (2026-12-29). Recebe SMS
-> em 2G `[CONFIRMADO]` (2026-12-30); em 3G ainda não se sabe. Não envia SMS nem faz
+> em 2G e 3G `[CONFIRMADO]` (2026-12-30); em 4G ainda não se sabe. Não envia SMS nem faz
 > ligações.
 
 Marcação: `[CONFIRMADO]` aparece no log do kernel original deste modelo, no
@@ -109,19 +109,21 @@ que chegou uma mensagem, sem número nem texto. O aplicativo **Mensagens**
 acompanha o que chega. Fotos (MMS) não funcionam. As mensagens só chegam com a
 **Internet do chip** ligada, que é quem mantém o modem atendido.
 
-Teste no aparelho em 2026-12-30, sem internet móvel e com um envio feito só para
-o teste, a um serviço gratuito da operadora:
+Teste no aparelho em 2026-12-30, sem conexão de dados e com envios feitos só para
+o teste, a um serviço gratuito da operadora. As respostas vinham em duas partes:
 
 | Rede | Envio | Recebimento |
 |---|---|---|
-| 2G | aceito em 4 s | resposta em duas partes, guardada e lida inteira |
-| 3G | falhou duas vezes: `80 2a` após 22 s e `80 2f` após 11 s | não testado |
+| 2G | aceito em 4 s, duas vezes | duas partes, guardadas e lidas inteiras `[CONFIRMADO]` |
+| 3G, com registro de dados | falhou três vezes: `80 2a`, `80 2f` e `80 6f` | duas partes, guardadas e lidas inteiras `[CONFIRMADO]` |
+| 3G, só com voz (`08 08` em 2) | aceito em 2 s, uma vez | sim |
 | 4G | o modem não registrou em 30 s só com LTE | não testado |
 
-Pela 3GPP TS 24.011 esses códigos são as causas 42 (congestionamento) e 47
-(recurso indisponível). Por que o 3G falha: `DESCONHECIDO`. No modo normal o
-tablet fica em 3G ou 4G, então o recebimento no dia a dia ainda não está
-confirmado.
+Pela 3GPP TS 24.011 esses códigos são as causas 42 (congestionamento), 47
+(recurso indisponível) e 111 (erro de protocolo). O envio só passou sem registro
+de dados: o modem parece mandar o SMS pelo domínio de pacotes, e a rede não o
+aceita ali `[HIPÓTESE]`. Isso só importa para um envio futuro. Falta testar o
+recebimento em 4G e com a internet do chip em uso.
 
 ## Internet móvel
 
@@ -284,7 +286,7 @@ python3 tests/test_sms.py
 1. `CP_START` no aparelho: feito.
 2. Estado do SIM, registro na rede e sinal, pelo canal 235: feito.
 3. Dados móveis: conecta em 3G e 4G e reconecta sozinho.
-4. SMS: recebe em 2G; falta confirmar em 3G e 4G, e enviar.
+4. SMS: recebe em 2G e 3G; falta confirmar em 4G, e enviar.
 5. Voz, que depende do áudio.
 
 A etapa 5 exige mais do substituto da RIL da Samsung que o `wisdom-modemd`

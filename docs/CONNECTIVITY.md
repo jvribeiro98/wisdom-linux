@@ -72,7 +72,7 @@ O teclado/mouse/controle Bluetooth: **dongle USB resolvia**, sem tocar no SCSC. 
 Mainline: **não existe** suporte a Shannon em 7885. O driver deste projeto,
 `modules/wisdom-modem/`, liga o modem, e o `wisdom-modemd` lê chip,
 operadora e sinal e
-conecta à internet móvel, com um botão no desktop. Recebe SMS, confirmado só em 2G; não envia SMS nem faz ligações. Ver [MODEM.md](MODEM.md).
+conecta à internet móvel, com um botão no desktop. Recebe SMS em 2G e 3G; não envia SMS nem faz ligações. Ver [MODEM.md](MODEM.md).
 
 ## 3. GNSS
 

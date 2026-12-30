@@ -38,7 +38,7 @@ Legenda: `[CONFIRMADO]` testado no SM-P205; `[INFERIDO]` derivado de dados;
 | Fone de ouvido | fluxo roda sem erro `[CONFIRMADO]` | saída não ouvida; testar com um fone |
 | Câmeras S5K4HA e S5K5E9 | imagem RAW nas duas `[CONFIRMADO]` | 30 qps; foco traseiro funciona; falta ISP |
 | Motor de vibração | funciona `[CONFIRMADO]` | — |
-| Modem | liga, lê o chip, registra e conecta à internet `[CONFIRMADO]` | 3G e 4G; recebe SMS, confirmado só em 2G; sem envio de SMS ou voz; precisa do `exynos7885_acpm_fvp.fw`; ver [MODEM.md](MODEM.md) |
+| Modem | liga, lê o chip, registra e conecta à internet `[CONFIRMADO]` | 3G e 4G; recebe SMS em 2G e 3G; sem envio de SMS ou voz; precisa do `exynos7885_acpm_fvp.fw`; ver [MODEM.md](MODEM.md) |
 | GNSS | sem driver | memória reservada; fora de escopo |
 | Decodificação de vídeo (MFC) | **sem driver utilizável** | vídeo em software |
 

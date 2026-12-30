@@ -16,8 +16,7 @@ All notable changes to this repository. Dates are ISO 8601.
   management firmware the plugin that the modem calls; without it that firmware
   crashed, which froze the CPU and GPU clocks until a reboot. See [docs/MODEM.md](docs/MODEM.md).
 - Receive text messages and show them in a window. Each one is on the disk before
-  the network is told that it arrived. Confirmed on 2G only: sending, done just
-  for the test, failed on 3G, and receiving there is untested.
+  the network is told that it arrived. Confirmed on 2G and 3G; LTE is untested.
 
 ## 2026-12-13 — first public snapshot
 

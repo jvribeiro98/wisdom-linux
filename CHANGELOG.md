@@ -7,7 +7,8 @@ All notable changes to this repository. Dates are ISO 8601.
 - Add a driver, an overlay, a loader and a small service for the SS310AP modem.
   On the development tablet it reads the SIM, registers on the network,
   reports the signal and connects to the mobile internet; no SMS or calls yet.
-  A switch on the desktop turns it on and off. The loader first gives the power
+  A switch on the desktop turns it on and off, and it reconnects by itself when
+  the signal comes back, in 3G or 4G. The loader first gives the power
   management firmware the plugin that the modem calls; without it that firmware
   crashed, which froze the CPU and GPU clocks until a reboot. See [docs/MODEM.md](docs/MODEM.md).
 

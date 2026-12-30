@@ -2,7 +2,7 @@
 
 > **Estado atual:** o modem liga, lê o chip, registra na rede, informa operadora
 > e sinal e conecta à internet móvel `[CONFIRMADO]` (2026-12-29). Ainda não há SMS
-> nem ligações, e a conexão em 4G ainda não foi vista.
+> nem ligações.
 
 Marcação: `[CONFIRMADO]` aparece no log do kernel original deste modelo, no
 device tree original ou no teste no aparelho; `[INFERIDO]` vem só do fonte da Samsung; `[HIPÓTESE]`
@@ -112,8 +112,8 @@ O aplicativo **Internet do chip** (`wisdom-mobile-switch`) liga e desliga o
 si, em modo de leitura, liga o modem se preciso e conecta. O APN fica em
 `/etc/wisdom/mobile.conf`. O NetworkManager cuida do endereço e do DNS, com o
 Wi-Fi sempre na frente. Desligar encerra a conexão e o rádio; o modem em si só
-apaga com o reinício do tablet. Se a rede derrubar a conexão, o programa tenta de
-novo quando ela voltar a aceitar dados (testado só no PC).
+apaga com o reinício do tablet. Se a rede derrubar a conexão, o programa a refaz,
+ver [Quando o sinal cai](#quando-o-sinal-cai).
 
 ### Medidas
 
@@ -128,9 +128,33 @@ interface. `[CONFIRMADO]` Gasto de bateria e uso por horas não foram medidos.
 `08` é só 4G. A tecnologia `21` é LTE, pela tabela da `libsec-ril` original. O
 `0d 14` vai antes do registro, como o LTE pede.
 
-O modem enxerga redes 4G `[CONFIRMADO]`: a busca (`08 04`) achou a de outra
-operadora. Do chip usado, ela só achou 3G e 2G no local do teste, então a conexão
-em 4G ainda não foi vista. Falta de cobertura ali é `[INFERIDO]`.
+Em 2026-12-29 o modem conectou em 4G `[CONFIRMADO]`, com sinal fraco (nível 0 a
+1) e ping de 38 a 64 ms. A velocidade em 4G não foi medida. Uma busca anterior
+(`08 04`), no mesmo dia, não achou o 4G da operadora do chip; a cobertura ali é
+fraca `[INFERIDO]`. No 4G o registro chega com o domínio 1, que vale para voz e
+dados juntos.
+
+### Quando o sinal cai
+
+O `wisdom-modemd` refaz a conexão assim que a rede aceita dados de novo. Se a rede
+recusa ou não responde em 45 s, ele espera 15 s e tenta outra vez, dobrando a
+espera até 5 minutos.
+
+Teste de 2026-12-29, com a queda provocada por comandos ao modem `[CONFIRMADO]`:
+
+| Queda | Reconexão |
+|---|---|
+| rádio desligado por 27 s | 6,7 s depois de religado, em 3G |
+| rede 4G reiniciada | cerca de 1 s |
+| 4G para 3G | 7 a 9 s |
+| 3G para 4G | 2 a 4 s |
+
+Logo após conectar em 3G, os primeiros pacotes demoraram de 2 a 5 s; depois o ping
+ficou entre 0,3 e 0,6 s, sem perda. A espera após recusa ou falta de resposta foi
+testada só no PC, e a perda de sinal em movimento não foi testada.
+
+A resposta `0d 09` traz, no 2º e no 3º byte, bits que dizem quais campos valem;
+`0x2000` é o MTU. Não é um código de erro.
 
 ## O firmware de energia
 
@@ -218,7 +242,7 @@ python3 tests/test_modemd.py
 
 1. `CP_START` no aparelho: feito.
 2. Estado do SIM, registro na rede e sinal, pelo canal 235: feito.
-3. Dados móveis: conecta em 3G; falta ver o 4G.
+3. Dados móveis: conecta em 3G e 4G e reconecta sozinho.
 4. SMS e, por último, voz, que depende do áudio.
 
 A etapa 4 exige mais do substituto da RIL da Samsung que o `wisdom-modemd`

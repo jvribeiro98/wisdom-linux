@@ -2,8 +2,7 @@
 
 > **Estado atual:** o modem liga, lê o chip, registra na rede, informa operadora
 > e sinal e conecta à internet móvel `[CONFIRMADO]` (2026-12-29). Ainda não há SMS
-> nem ligações. Há um problema aberto com a energia, ver
-> [Problemas abertos](#problemas-abertos): não deixe ligado no uso diário.
+> nem ligações, e a conexão em 4G ainda não foi vista.
 
 Marcação: `[CONFIRMADO]` aparece no log do kernel original deste modelo, no
 device tree original ou no teste no aparelho; `[INFERIDO]` vem só do fonte da Samsung; `[HIPÓTESE]`
@@ -17,9 +16,11 @@ ainda precisa do aparelho.
 | `overlays/modem.dtso` | endereços, interrupções e GPIOs, iguais aos do device tree original |
 | `target/bin/wisdom-modem` | lê o firmware da partição `radio` e conduz a partida; faz o papel do `cbd` |
 | `target/bin/wisdom-modemd` | atende o modem ligado e mostra chip, rede e sinal; com `--connect`, conecta à internet |
+| `target/bin/wisdom-mobile`, `target/systemd/wisdom-mobile.service` | ligam tudo na ordem certa e conectam |
+| `target/bin/wisdom-mobile-switch` | janela com o botão de ligar e desligar |
 | `tests/modem_layout.c` | compara os anéis de memória com os que o kernel original registrou |
 | `tests/test_modem_loader.py` | testa o carregador com uma imagem inventada e um driver simulado |
-| `tests/test_modemd.py` | testa o `wisdom-modemd` com mensagens do log original |
+| `tests/test_modemd.py` | testa o `wisdom-modemd` com mensagens do log original, e os textos da janela |
 
 Nada disso inicia sozinho no boot.
 
@@ -67,15 +68,15 @@ sequência, sequência respondida, grupo, índice e tipo. Tipos do lado do table
 | Mensagem | Conteúdo |
 |---|---|
 | `05 01` | chip: `80` ausente, `00` pronto, `82` iniciado, `83` agenda lida |
-| `01 07` | rádio: 1 desligado, 2 ligado |
+| `01 07` | rádio: 1 desligado, 2 ligado; executar com `02 02` liga e com `01 00` desliga |
 | `08 05` | registro: tecnologia, domínio (2 voz, 3 dados), estado |
 | `08 03` | operadora, em ASCII a partir do 4º byte |
 | `07 06` | sinal: dBm sem o sinal negativo, nível de 0 a 31 `[INFERIDO]` |
 | `80 01` | confirmação; código `0x8000` é aceito |
 
 No canal 245 o modem lê e grava o NV (`42 01` e `42 02` na `libsamsung-ipc`). Um
-pedido maior que um quadro continua nos seguintes. O pedido `0x11` é
-`DESCONHECIDO` e fica sem resposta. O modem gravou 139 KB em dois pedidos e
+pedido maior que um quadro continua nos seguintes. O pedido `0x11`, de
+abrir um arquivo, fica sem resposta. O modem gravou 139 KB em dois pedidos e
 aceitou as respostas. `[CONFIRMADO]`
 
 O `wisdom-modemd` aplica as gravações só numa cópia em memória, perdida no fim;
@@ -104,23 +105,54 @@ ip link set wwan0 netns modem
 ip netns exec modem ping -c 4 1.1.1.1
 ```
 
-Teste de 2026-12-29, em 3G e sem usuário nem senha: conectou 3 s após o pedido;
-ping de 47 a 73 ms sem perda; HTTP e HTTPS com resposta 200. Gastou cerca de
-14 KB. Velocidade, LTE e uso prolongado não foram medidos.
+### No desktop
+
+O aplicativo **Internet do chip** (`wisdom-mobile-switch`) liga e desliga o
+`wisdom-mobile.service`, que não inicia no boot. O serviço monta a `efs` só para
+si, em modo de leitura, liga o modem se preciso e conecta. O APN fica em
+`/etc/wisdom/mobile.conf`. O NetworkManager cuida do endereço e do DNS, com o
+Wi-Fi sempre na frente. Desligar encerra a conexão e o rádio; o modem em si só
+apaga com o reinício do tablet. Se a rede derrubar a conexão, o programa tenta de
+novo quando ela voltar a aceitar dados (testado só no PC).
+
+### Medidas
+
+Teste de 2026-12-29, em 3G e sem usuário nem senha, com o Wi-Fi desligado e a
+CPU em carga variável: conexão em cerca de 11 s após ligar; ping de 37 a 53 ms;
+25 MB recebidos a 5,5 Mbit/s e 3 MB enviados a 2,2 Mbit/s, sem perda na
+interface. `[CONFIRMADO]` Gasto de bateria e uso por horas não foram medidos.
+
+### 4G
+
+`08 0a` escolhe as redes por bits; `0b` inclui 2G, 3G e 4G e já vem assim, e
+`08` é só 4G. A tecnologia `21` é LTE, pela tabela da `libsec-ril` original. O
+`0d 14` vai antes do registro, como o LTE pede.
+
+O modem enxerga redes 4G `[CONFIRMADO]`: a busca (`08 04`) achou a de outra
+operadora. Do chip usado, ela só achou 3G e 2G no local do teste, então a conexão
+em 4G ainda não foi vista. Falta de cobertura ali é `[INFERIDO]`.
+
+## O firmware de energia
+
+O modem fala direto com o firmware de energia (ACPM), sem passar pelo Linux, e
+chama o complemento de frequências dele (FVP, plugin 3). O kernel original carrega
+esse complemento em todo boot; o nosso não carregava. Quando os dados começavam,
+o firmware pulava para o endereço vazio `0x7800` e travava com um hard fault,
+visto no registro dele. CPU e GPU ficavam sem trocar de clock, com o erro -108,
+até o reinício. `[CONFIRMADO]`, em duas de duas tentativas.
+
+O `wisdom-modem` agora carrega o complemento antes de ligar o modem e se recusa a
+continuar sem ele. O arquivo é `exynos7885_acpm_fvp.fw`, ver
+[FIRMWARE.md](FIRMWARE.md). Depois disso não houve falha em quatro partidas do
+modem, com mais de 5000 trocas de clock numa delas. `[CONFIRMADO]` O complemento
+decide sozinho, com as tabelas da Samsung, a frequência que o modem pede; se ele
+muda a da memória durante o uso é `DESCONHECIDO`.
 
 ## Problemas abertos
 
-- **O controle de energia parou uma vez.** Cerca de 8 s após o `INIT_END`, na hora
-  em que os dados começaram, um pedido ao ACPM não teve resposta (`Timeout! ch:2`).
-  O driver do ACPM então recusa os pedidos seguintes (erro -108), e CPU e GPU
-  ficam sem trocar de clock até o tablet reiniciar. `[CONFIRMADO]` Não ocorreu nas
-  13 inicializações anteriores do registro do sistema, 12 sem modem e uma com o
-  modem sem dados. A ligação com o modem é `[INFERIDO]` de um só caso; a causa é
-  `DESCONHECIDO`. Uma `[HIPÓTESE]`: o modem pede clocks de memória e de barramento
-  pela mailbox, e o driver ainda não os atende.
-- Com o freio térmico por clock também parado nesse estado, reinicie o tablet se
-  o erro aparecer.
-- O pedido de arquivo `0x11` não é respondido.
+- O pedido de arquivo `0x11` (abrir) não é respondido. O modem pede
+  `CP_AUDIO_SLSI_OMC_AUDIODATA.bin`, que é o áudio das ligações.
+- As mudanças do NV se perdem quando o serviço para.
 
 ## Cuidados
 
@@ -131,7 +163,8 @@ ping de 47 a 73 ms sem perda; HTTP e HTTPS com resposta 200. Gastou cerca de
 - O NV é lido no próprio tablet. Não copie para o PC nem anexe a relatos.
 - Depois de ligado, o modem só para com um reinício do tablet; o módulo não sai
   da memória.
-- O driver não muda tensões nem limites de clock.
+- O driver não muda tensões nem limites de clock; o firmware de energia atende o
+  modem com as tabelas da Samsung, como no sistema original.
 
 ## Teste no aparelho
 
@@ -185,7 +218,7 @@ python3 tests/test_modemd.py
 
 1. `CP_START` no aparelho: feito.
 2. Estado do SIM, registro na rede e sinal, pelo canal 235: feito.
-3. Dados móveis: conecta; falta resolver o problema de energia.
+3. Dados móveis: conecta em 3G; falta ver o 4G.
 4. SMS e, por último, voz, que depende do áudio.
 
 A etapa 4 exige mais do substituto da RIL da Samsung que o `wisdom-modemd`

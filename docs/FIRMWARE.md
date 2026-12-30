@@ -38,6 +38,7 @@ desenvolvimento):
 | `APBargeIn_AUDIO_SLSI.bin` | 9.184 | `d3fbe79668d9d72e19fac73efd0b189049fa6b1aae20b2271b5078a8394b0c1b` | ABOX (barge-in) | `exynos7885-abox-rproc` |
 | `calliope_dram.bin` | 2.018.400 | `f35ec94146fe476c765f6fc8254be112fc38f0f3d2b821c74c675bb23fed62e5` | ABOX DSP code+data | `exynos7885-abox-rproc` |
 | `calliope_sram.bin` | 28.544 | `df08279adb9f6758ea89a7fe02321c4048a6b6f02389510e92b3a7a465c3fa8d` | ABOX SRAM | `exynos7885-abox-rproc` |
+| `exynos7885_acpm_fvp.fw` | 12.288 | `3793478b6df52fe760a89cbcfb258a9c489365ee2d13d9dae8df2f161abadb61` | firmware de energia (ACPM), complemento de frequências | `wisdom-modem` |
 | `mfc_fw.bin` | 786.660 | `bbdeb79ce68ec509549d6f00701c1d55b0835d371f8403e6a5a7f40bc05f5cb4` | MFC (vídeo) | ainda sem driver utilizável |
 
 ### Não extraídos de propósito
@@ -66,6 +67,10 @@ instalado, coloque os arquivos usados **planos** em `/opt/wisdom/firmware`; os
 scripts `wisdom-sound` e `wisdom-wireless` apontam
 `/sys/module/firmware_class/parameters/path` para lá.
 
+O `exynos7885_acpm_fvp.fw` não está em `/vendor`: o kernel original o traz embutido,
+e ele também vem na pasta `firmware/` do fonte do kernel publicado pela Samsung.
+O daqui é idêntico ao do kernel original da unidade de desenvolvimento.
+
 `mx140_t_wlan*.hcf` são variantes regionais; o port usa `mx140_wlan.hcf` e
 `mx140_bt.hcf`. O firmware do modem não deve ser copiado: o
 `wisdom-modem` o lê da partição `radio` do próprio tablet.
@@ -77,7 +82,7 @@ scripts `wisdom-sound` e `wisdom-wireless` apontam
 | `mx140*.bin`, `*.hcf` | Samsung | proprietária, sem licença de redistribuição | **não** |
 | `tfadsp.bin`, `Tfa98xx.cnt` | NXP | proprietária | **não** |
 | `AP_*_AUDIO_SLSI.bin`, `calliope_*` | Samsung | proprietária | **não** |
-| `mfc_fw.bin` | Samsung | proprietária | **não** |
+| `mfc_fw.bin`, `exynos7885_acpm_fvp.fw` | Samsung | proprietária | **não** |
 | `fimc_is_*`, `setfile_*` | Samsung | proprietária | **não** |
 
 Regra prática: o firmware é carregado da cópia local do usuário, como o Android

@@ -4,6 +4,10 @@ All notable changes to this repository. Dates are ISO 8601.
 
 ## Unreleased
 
+- Start the system on the internal storage also after an unclean power-off. The
+  initramfs kept its partition read-only, so ext4 could not replay the journal
+  and the tablet stayed in the built-in shell. Tested on the tablet by
+  restarting it without unmounting. A new boot image is needed.
 - Add a driver, an overlay, a loader and a small service for the SS310AP modem.
   On the development tablet it reads the SIM, registers on the network,
   reports the signal and connects to the mobile internet; no SMS or calls yet.

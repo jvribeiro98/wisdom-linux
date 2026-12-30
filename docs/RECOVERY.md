@@ -17,6 +17,14 @@ Ou seja, com a nossa imagem em BOOT, o retorno automático abre o **Android**, s
 usar o conteúdo de BOOT. De lá se leem os logs e se restaura BOOT, tudo por adb e
 sem teclas.
 
+## Desligamento brusco
+
+O Debian na memória interna abre mesmo depois de um corte sem desmontar
+`[CONFIRMADO]` (2026-12-30, um teste com `systemctl reboot --force --force`; o
+`dmesg` mostrou `recovery complete`). Imagens anteriores ao commit `0f517dc` param
+no console do initramfs com `cannot mount /dev/mmcblk0p32`, porque o ext4 precisa
+gravar para recuperar o journal. Um corte de energia pelo botão não foi testado.
+
 ## Logs
 
 **Não desligue o aparelho antes de salvar o log.** Evidência do `last_kmsg`:

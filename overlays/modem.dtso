@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SS310AP modem for the wisdom-modem module. Addresses, interrupts and GPIOs
+ * are those of mcu_ipc@12080000, mif_pdata and modem_if in the vendor's device
+ * tree. The memory is reserved in the base device tree (modem@f5400000).
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&{/} {
+	#address-cells = <2>;
+	#size-cells = <1>;
+
+	modem@12080000 {
+		compatible = "wisdom,ss310ap";
+		reg = <0x0 0x12080000 0x180>, <0x0 0xf5400000 0x7800000>;
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 19 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 217 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "mbox", "active", "wdog";
+		samsung,syscon-phandle = <&pmu_system_controller>;
+		hw-rev-gpios = <&gpg3 7 GPIO_ACTIVE_HIGH>,
+			       <&gpg4 0 GPIO_ACTIVE_HIGH>,
+			       <&gpg4 1 GPIO_ACTIVE_HIGH>;
+	};
+};

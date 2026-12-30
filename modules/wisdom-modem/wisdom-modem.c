@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Start the SS310AP modem of the Exynos 7885/7904, up to CP_START.
+ *
+ * The program wisdom-modem copies the firmware here, this driver has EL3 check
+ * its signature and releases the modem, and the two then agree on the shared
+ * memory. The sequence, registers and messages are those of
+ * drivers/misc/modem_v1, mcu_ipc and cal-if of Samsung's kernel. Nothing here
+ * touches a partition, and there are no calls, SMS or data yet: the modem is
+ * not told that a radio interface layer is ready (INIT_END).
+ *
+ * A modem that runs cannot be stopped safely, so the module then stays loaded
+ * and only a reboot starts it again.
+ */
+#include <linux/arm-smccc.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/kfifo.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/soc/samsung/exynos-pmu.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+
+#include "layout.h"
+
+/* Offsets in the memory of the modem */
+#define BOOT_MAX	0x10000		/* the main image follows the loader */
+#define VSS_OFFSET	0x6900000
+#define VSS_MAGIC	(VSS_OFFSET + 0x500000)
+#define IPC_OFFSET	0x7000000
+#define MODEM_SIZE	(IPC_OFFSET + WM_IPC_SIZE)
+
+/* Mailbox: INTxx0 are interrupts to the CPUs, INTxx1 those to the modem */
+#define MBOX_INTCR0	0x0c
+#define MBOX_INTSR0	0x14
+#define MBOX_INTGR1	0x1c
+#define MBOX_INTCR1	0x20
+#define MBOX_VALUE(n)	(0x80 + 4 * (n))
+#define MBOX_VALUES	64
+
+#define AP2CP_MSG	0
+#define CP2AP_MSG	1
+#define AP2CP_STATUS	2
+#define CP2AP_STATUS	3
+#define INT_MSG		0
+
+/* AP2CP_STATUS and CP2AP_STATUS */
+#define AP_WAKEUP	BIT(0)
+#define STATUS_MASK	GENMASK(4, 1)
+#define AP_STATUS_ON	BIT(1)
+#define AP_ACTIVE	BIT(5)
+#define AP_HW_REV(n)	((n) << 6)
+
+/* Messages */
+#define MSG_VALID	0x80
+#define MSG_CMD		0x40
+#define MSG_CMD_MASK	0x3f
+#define MSG_SEND_RAW	0x01
+#define CMD_INIT_START	0x01
+#define CMD_CRASH_RESET	0x07
+#define CMD_PHONE_START	0x08
+#define CMD_CRASH_EXIT	0x09
+#define CMD_PIF_INIT_DONE 0x0d
+
+#define MAGIC_BOOT	0x424f4f54
+#define MAGIC_IPC	0xaa
+
+/* A SIPC5 frame of the boot channel with one 32-bit word */
+#define SIPC5_START	0xf8
+#define SIPC5_FLAGS	0x07
+#define SIPC5_PADDING	0x04
+#define SIPC5_CH_BOOT	215
+#define FRAME_LEN	8
+
+/* PMU */
+#define PMU_CP_STATUS	0x0504
+#define PMU_CP_UP	5
+#define PMU_SHARED	0x3648
+#define PMU_SHARED_REQ	BIT(2)
+
+/* EL3: check the firmware, or access CP_CTRL */
+#define SMC_CP		0x82000700
+#define SMC_CP_BOOT	0
+#define SMC_CP_REINIT	2
+#define SMC_CP_READ	3
+#define SMC_CP_WRITE	4
+#define SMC_CP_NOT_WORKING 11
+#define SMC_SSS_CLK	0x82001011
+enum { CTRL_S, CTRL_NS };
+#define CTRL_NS_PWRON		BIT(1)
+#define CTRL_NS_ACTIVE_CLR	BIT(6)
+#define CTRL_NS_RESET_REQ_CLR	BIT(8)
+#define CTRL_S_START		BIT(3)
+
+struct wm_start { __u32 boot_size, main_size; };
+struct wm_xchg { __u32 request, response; };
+#define WM_PREPARE	_IO('W', 0x40)
+#define WM_START	_IOW('W', 0x41, struct wm_start)
+#define WM_XCHG		_IOWR('W', 0x42, struct wm_xchg)
+#define WM_WAIT		_IO('W', 0x43)
+
+enum wm_state { OFFLINE, PREPARED, BOOTING, ONLINE, CRASHED };
+static const char * const state_names[] = {
+	"offline", "prepared", "booting", "online", "crashed"
+};
+
+struct wm {
+	struct device *dev;
+	void __iomem *mbox;
+	void *mem, *ipc;
+	struct regmap *pmu;
+	struct gpio_descs *hw_rev;
+	struct miscdevice misc;
+	int irq_active, irq_wdt;
+	struct mutex lock;	/* one request from user space at a time */
+	struct mutex link;	/* mailbox status word and shared regulators */
+	wait_queue_head_t wait;
+	enum wm_state state;
+	DECLARE_KFIFO(msgs, u32, 16);
+};
+
+static u32 mbox_read(struct wm *wm, int n)
+{
+	return readl(wm->mbox + MBOX_VALUE(n));
+}
+
+static void mbox_write(struct wm *wm, int n, u32 v)
+{
+	writel(v, wm->mbox + MBOX_VALUE(n));
+}
+
+static void mbox_update(struct wm *wm, int n, u32 mask, u32 v)
+{
+	mbox_write(wm, n, (mbox_read(wm, n) & ~mask) | v);
+}
+
+static u32 *ipc32(struct wm *wm, u32 offset)
+{
+	return wm->ipc + offset;
+}
+
+static void set_state(struct wm *wm, enum wm_state state)
+{
+	WRITE_ONCE(wm->state, state);
+	wake_up_all(&wm->wait);
+}
+
+static unsigned long smc_cp(unsigned long cmd, unsigned long a, unsigned long b)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(SMC_CP, cmd, a, b, 0, 0, 0, 0, &res);
+	return res.a0;
+}
+
+/* CP_CTRL comes in two halves, each above a 16-bit error code. */
+static int ctrl_set(struct wm *wm, int reg, u32 bits)
+{
+	u32 lo = smc_cp(SMC_CP_READ, 0, reg), hi = smc_cp(SMC_CP_READ, 1, reg);
+	u32 v = (hi & 0xffff0000) | lo >> 16;
+	u32 err;
+
+	if ((lo | hi) & 0xffff) {
+		dev_err(wm->dev, "CP_CTRL %d: read error %#x %#x\n", reg, lo, hi);
+		return -EIO;
+	}
+	err = smc_cp(SMC_CP_WRITE, v | bits, reg);
+	dev_info(wm->dev, "CP_CTRL %d: %#010x -> %#010x (%u)\n", reg, v, v | bits, err);
+	return err ? -EIO : 0;
+}
+
+/* Keep the regulators that both sides use on. Returns whether to wait. */
+static bool shared_get(struct wm *wm)
+{
+	mbox_update(wm, AP2CP_STATUS, AP_WAKEUP, AP_WAKEUP);
+	regmap_update_bits(wm->pmu, PMU_SHARED, PMU_SHARED_REQ, PMU_SHARED_REQ);
+	return !(mbox_read(wm, CP2AP_STATUS) & STATUS_MASK);
+}
+
+static void shared_put(struct wm *wm)
+{
+	regmap_update_bits(wm->pmu, PMU_SHARED, PMU_SHARED_REQ, 0);
+	mbox_update(wm, AP2CP_STATUS, AP_WAKEUP, 0);
+}
+
+static void send_msg(struct wm *wm, u32 msg)
+{
+	bool wait;
+
+	guard(mutex)(&wm->link);
+	mb();	/* shared memory before the interrupt */
+	mbox_write(wm, AP2CP_MSG, msg | MSG_VALID);
+	wait = shared_get(wm);
+	writel(BIT(INT_MSG), wm->mbox + MBOX_INTGR1);
+	if (wait)
+		usleep_range(3000, 3500);
+	shared_put(wm);
+}
+
+static irqreturn_t mbox_irq(int irq, void *data)
+{
+	struct wm *wm = data;
+	u32 stat = readl(wm->mbox + MBOX_INTSR0) & 0xffff0000;
+
+	if (!stat)
+		return IRQ_NONE;
+	writel(stat, wm->mbox + MBOX_INTCR0);
+	if (!(stat & BIT(16 + INT_MSG)))
+		return IRQ_HANDLED;	/* clock and wakelock requests */
+	kfifo_put(&wm->msgs, mbox_read(wm, CP2AP_MSG));
+	return IRQ_WAKE_THREAD;
+}
+
+static void handle_cmd(struct wm *wm, u32 cmd)
+{
+	enum wm_state state = READ_ONCE(wm->state);
+
+	switch (cmd) {
+	case CMD_INIT_START:
+		if (state != BOOTING)
+			break;
+		if (!wm_layout_init(wm->ipc)) {
+			dev_err(wm->dev, "the rings do not fit\n");
+			break;
+		}
+		send_msg(wm, MSG_CMD | CMD_PIF_INIT_DONE);
+		dev_info(wm->dev, "INIT_START, answered PIF_INIT_DONE\n");
+		break;
+	case CMD_PHONE_START:
+		/* Comes again and again until INIT_END, which is not sent. */
+		if (state != BOOTING)
+			break;
+		*ipc32(wm, WM_ACCESS) = 0;
+		*ipc32(wm, WM_MAGIC) = 0;
+		memset(wm->ipc + WM_HEADS, 0, WM_HEADS_SIZE);
+		*ipc32(wm, WM_MAGIC) = MAGIC_IPC;
+		*ipc32(wm, WM_ACCESS) = 1;
+		mb();
+		disable_irq(wm->irq_active);
+		enable_irq(wm->irq_wdt);
+		dev_info(wm->dev, "CP_START, the modem runs\n");
+		set_state(wm, ONLINE);
+		break;
+	case CMD_CRASH_RESET:
+	case CMD_CRASH_EXIT:
+		dev_err(wm->dev, "the modem crashed (command %#x)\n", cmd);
+		set_state(wm, CRASHED);
+		break;
+	default:
+		dev_info_ratelimited(wm->dev, "command %#x ignored\n", cmd);
+	}
+}
+
+static irqreturn_t mbox_thread(int irq, void *data)
+{
+	struct wm *wm = data;
+	u32 msg;
+
+	while (kfifo_get(&wm->msgs, &msg))
+		if ((msg & (MSG_VALID | MSG_CMD)) == (MSG_VALID | MSG_CMD))
+			handle_cmd(wm, msg & MSG_CMD_MASK);
+	wake_up_all(&wm->wait);
+	return IRQ_HANDLED;
+}
+
+/* The modem died while booting (active) or later (watchdog). */
+static irqreturn_t crash_irq(int irq, void *data)
+{
+	disable_irq_nosync(irq);
+	return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t crash_thread(int irq, void *data)
+{
+	struct wm *wm = data;
+	bool wdt = irq == wm->irq_wdt;
+
+	ctrl_set(wm, CTRL_NS, wdt ? CTRL_NS_RESET_REQ_CLR : CTRL_NS_ACTIVE_CLR);
+	dev_err(wm->dev, "the modem %s\n", wdt ? "hit its watchdog" : "failed to boot");
+	set_state(wm, CRASHED);
+	return IRQ_HANDLED;
+}
+
+static int modem_powered(struct wm *wm)
+{
+	u32 v;
+	int ret = regmap_read(wm->pmu, PMU_CP_STATUS, &v);
+
+	return ret ?: (v & 7) == PMU_CP_UP;
+}
+
+/* Take the memory back, so that the firmware can be written. */
+static int wm_prepare(struct wm *wm)
+{
+	unsigned long err;
+	int ret;
+
+	if (wm->state != OFFLINE && wm->state != PREPARED)
+		return -EBUSY;
+	ret = modem_powered(wm);
+	if (ret) {
+		dev_err(wm->dev, "the modem is on already, reboot first\n");
+		return ret < 0 ? ret : -EBUSY;
+	}
+	err = smc_cp(SMC_CP_REINIT, 0, 0);
+	if (err && err != SMC_CP_NOT_WORKING) {
+		dev_err(wm->dev, "EL3 keeps the memory: %lu\n", err);
+		return -EACCES;
+	}
+	*(u32 *)(wm->mem + VSS_MAGIC) = 0;
+	set_state(wm, PREPARED);
+	return 0;
+}
+
+static int wm_start(struct wm *wm, const struct wm_start *s)
+{
+	struct arm_smccc_res res;
+	unsigned long err;
+	u32 v, rev = 0;
+	int i, ret;
+
+	if (wm->state != PREPARED)
+		return -EINVAL;
+	if (!s->boot_size || s->boot_size > BOOT_MAX || !s->main_size ||
+	    s->main_size > VSS_OFFSET - BOOT_MAX)
+		return -EINVAL;
+
+	set_state(wm, OFFLINE);		/* no writes from here on */
+	mb();
+	arm_smccc_smc(SMC_SSS_CLK, 0, 0, 0, 0, 0, 0, 0, &res);
+	err = smc_cp(SMC_CP_BOOT, s->boot_size, s->main_size);
+	arm_smccc_smc(SMC_SSS_CLK, 1, 0, 0, 0, 0, 0, 0, &res);
+	if (err) {
+		dev_err(wm->dev, "EL3 refused the firmware: %lu\n", err);
+		return -EKEYREJECTED;
+	}
+
+	for (i = 0; i < wm->hw_rev->ndescs; i++) {
+		ret = gpiod_get_value_cansleep(wm->hw_rev->desc[i]);
+		if (ret < 0)
+			return ret;
+		rev |= ret << i;
+	}
+	kfifo_reset(&wm->msgs);
+
+	scoped_guard(mutex, &wm->link) {
+		for (i = 0; i < MBOX_VALUES; i++)
+			mbox_write(wm, i, 0);
+		mbox_write(wm, AP2CP_STATUS, AP_HW_REV(rev) | AP_ACTIVE);
+		__module_get(THIS_MODULE);	/* never dropped */
+		set_state(wm, BOOTING);
+		shared_get(wm);
+		ret = ctrl_set(wm, CTRL_NS, CTRL_NS_PWRON);
+		if (!ret)
+			ret = ctrl_set(wm, CTRL_S, CTRL_S_START);
+		if (!ret)
+			ret = regmap_read_poll_timeout(wm->pmu, PMU_CP_STATUS, v,
+						       (v & 7) == PMU_CP_UP, 100, 50000);
+		shared_put(wm);
+	}
+	if (ret) {
+		dev_err(wm->dev, "the modem did not power up: %d\n", ret);
+		goto fail;
+	}
+	msleep(300);
+
+	enable_irq(wm->irq_active);
+	ret = read_poll_timeout(mbox_read, v, v & STATUS_MASK, 10000, 2000000,
+				false, wm, CP2AP_STATUS);
+	if (ret) {
+		dev_err(wm->dev, "no sign of life from the loader\n");
+		disable_irq(wm->irq_active);
+		goto fail;
+	}
+
+	memset(wm->ipc + WM_HEADS, 0, WM_HEADS_SIZE);
+	*ipc32(wm, WM_MAGIC) = MAGIC_BOOT;
+	mb();
+	scoped_guard(mutex, &wm->link)
+		mbox_update(wm, AP2CP_STATUS, STATUS_MASK, AP_STATUS_ON);
+	dev_info(wm->dev, "board revision %u, loader status %#x\n", rev, v);
+	return 0;
+fail:
+	set_state(wm, CRASHED);
+	return ret;
+}
+
+static void ring_copy(void *buf, u32 size, u32 pos, u8 *data, u32 len, bool write)
+{
+	u8 *ring = buf;
+
+	for (; len--; pos = (pos + 1) % size, data++) {
+		if (write)
+			ring[pos] = *data;
+		else
+			*data = ring[pos];
+	}
+}
+
+/* Take one frame out of the boot ring. 0: none yet. */
+static int recv_word(struct wm *wm, u32 *word)
+{
+	u32 in = READ_ONCE(*ipc32(wm, WM_RX_HEAD));
+	u32 out = READ_ONCE(*ipc32(wm, WM_RX_TAIL));
+	u32 used, len, total;
+	u8 f[FRAME_LEN];
+
+	if (in >= WM_RX_SIZE || out >= WM_RX_SIZE)
+		return -EPROTO;
+	used = (in + WM_RX_SIZE - out) % WM_RX_SIZE;
+	if (!used)
+		return 0;
+	rmb();	/* the index before the data */
+	if (used < FRAME_LEN)
+		return -EPROTO;
+	ring_copy(wm->ipc + WM_RX_BUF, WM_RX_SIZE, out, f, FRAME_LEN, false);
+	len = f[2] | f[3] << 8;
+	total = f[0] & SIPC5_PADDING ? ALIGN(len, 8) : len;
+	if ((f[0] & ~SIPC5_FLAGS) != SIPC5_START || f[0] & 3 ||
+	    f[1] != SIPC5_CH_BOOT || len < FRAME_LEN || total > used) {
+		dev_err(wm->dev, "bad frame %*ph, %u bytes\n", FRAME_LEN, f, used);
+		return -EPROTO;
+	}
+	memcpy(word, f + 4, 4);
+	mb();
+	WRITE_ONCE(*ipc32(wm, WM_RX_TAIL), (out + total) % WM_RX_SIZE);
+	return 1;
+}
+
+static int wm_xchg(struct wm *wm, struct wm_xchg *x)
+{
+	u8 f[FRAME_LEN] = { SIPC5_START | SIPC5_PADDING, SIPC5_CH_BOOT, FRAME_LEN };
+	u32 in = READ_ONCE(*ipc32(wm, WM_TX_HEAD));
+	u32 out = READ_ONCE(*ipc32(wm, WM_TX_TAIL));
+	long left;
+	int ret = 0;
+
+	if (wm->state != BOOTING)
+		return -EINVAL;
+	if (in != out || in >= WM_TX_SIZE)
+		return -EPROTO;		/* the last one was not taken */
+	memcpy(f + 4, &x->request, 4);
+	ring_copy(wm->ipc + WM_TX_BUF, WM_TX_SIZE, in, f, FRAME_LEN, true);
+	mb();
+	WRITE_ONCE(*ipc32(wm, WM_TX_HEAD), (in + FRAME_LEN) % WM_TX_SIZE);
+	send_msg(wm, MSG_SEND_RAW);
+
+	left = wait_event_interruptible_timeout(wm->wait,
+			READ_ONCE(wm->state) != BOOTING ||
+			(ret = recv_word(wm, &x->response)), 5 * HZ);
+	if (left < 0)
+		return left;
+	if (ret)
+		return ret < 0 ? ret : 0;
+	return left ? -EIO : -ETIMEDOUT;
+}
+
+static int wm_wait(struct wm *wm)
+{
+	long left = wait_event_interruptible_timeout(wm->wait,
+			READ_ONCE(wm->state) != BOOTING, 15 * HZ);
+
+	if (left < 0)
+		return left;
+	return READ_ONCE(wm->state) == ONLINE ? 0 : left ? -EIO : -ETIMEDOUT;
+}
+
+static struct wm *to_wm(struct file *file)
+{
+	return container_of(file->private_data, struct wm, misc);
+}
+
+/* The position in the file is the offset in the memory of the modem. */
+static ssize_t wm_write(struct file *file, const char __user *buf, size_t len, loff_t *pos)
+{
+	struct wm *wm = to_wm(file);
+
+	guard(mutex)(&wm->lock);
+	if (wm->state != PREPARED)
+		return -EINVAL;
+	if (*pos < 0 || *pos >= IPC_OFFSET || len > IPC_OFFSET - *pos)
+		return -EFBIG;
+	if (copy_from_user(wm->mem + *pos, buf, len))
+		return -EFAULT;
+	*pos += len;
+	return len;
+}
+
+static long wm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct wm *wm = to_wm(file);
+	struct wm_start s;
+	struct wm_xchg x;
+	int ret;
+
+	guard(mutex)(&wm->lock);
+	switch (cmd) {
+	case WM_PREPARE:
+		return wm_prepare(wm);
+	case WM_START:
+		if (copy_from_user(&s, (void __user *)arg, sizeof(s)))
+			return -EFAULT;
+		return wm_start(wm, &s);
+	case WM_XCHG:
+		if (copy_from_user(&x, (void __user *)arg, sizeof(x)))
+			return -EFAULT;
+		ret = wm_xchg(wm, &x);
+		if (!ret && copy_to_user((void __user *)arg, &x, sizeof(x)))
+			ret = -EFAULT;
+		return ret;
+	case WM_WAIT:
+		return wm_wait(wm);
+	}
+	return -ENOTTY;
+}
+
+static const struct file_operations wm_fops = {
+	.owner = THIS_MODULE,
+	.write = wm_write,
+	.unlocked_ioctl = wm_ioctl,
+	.llseek = default_llseek,
+};
+
+static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct wm *wm = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s powered=%d cp_status=%#x\n",
+			  state_names[READ_ONCE(wm->state)], modem_powered(wm),
+			  mbox_read(wm, CP2AP_STATUS));
+}
+static DEVICE_ATTR_RO(state);
+static struct attribute *wm_attrs[] = { &dev_attr_state.attr, NULL };
+ATTRIBUTE_GROUPS(wm);
+
+static int wm_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *res;
+	struct wm *wm;
+	int irq, ret;
+
+	wm = devm_kzalloc(dev, sizeof(*wm), GFP_KERNEL);
+	if (!wm)
+		return -ENOMEM;
+	wm->dev = dev;
+	mutex_init(&wm->lock);
+	mutex_init(&wm->link);
+	init_waitqueue_head(&wm->wait);
+	INIT_KFIFO(wm->msgs);
+	platform_set_drvdata(pdev, wm);
+
+	wm->mbox = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(wm->mbox))
+		return PTR_ERR(wm->mbox);
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	if (!res || resource_size(res) != MODEM_SIZE)
+		return dev_err_probe(dev, -EINVAL, "unexpected modem memory\n");
+	wm->mem = devm_memremap(dev, res->start, MODEM_SIZE, MEMREMAP_WC);
+	if (IS_ERR(wm->mem))
+		return PTR_ERR(wm->mem);
+	wm->ipc = wm->mem + IPC_OFFSET;
+	wm->pmu = exynos_get_pmu_regmap_by_phandle(dev->of_node, "samsung,syscon-phandle");
+	if (IS_ERR(wm->pmu))
+		return dev_err_probe(dev, PTR_ERR(wm->pmu), "no PMU\n");
+	wm->hw_rev = devm_gpiod_get_array(dev, "hw-rev", GPIOD_IN);
+	if (IS_ERR(wm->hw_rev))
+		return dev_err_probe(dev, PTR_ERR(wm->hw_rev), "no board revision\n");
+
+	wm->irq_active = platform_get_irq_byname(pdev, "active");
+	if (wm->irq_active < 0)
+		return wm->irq_active;
+	wm->irq_wdt = platform_get_irq_byname(pdev, "wdog");
+	if (wm->irq_wdt < 0)
+		return wm->irq_wdt;
+	irq = platform_get_irq_byname(pdev, "mbox");
+	if (irq < 0)
+		return irq;
+	ret = devm_request_threaded_irq(dev, wm->irq_active, crash_irq, crash_thread,
+					IRQF_NO_AUTOEN, "modem-active", wm);
+	if (!ret)
+		ret = devm_request_threaded_irq(dev, wm->irq_wdt, crash_irq, crash_thread,
+						IRQF_NO_AUTOEN, "modem-wdog", wm);
+	if (ret)
+		return ret;
+	writel(0xffff, wm->mbox + MBOX_INTCR1);
+	ret = devm_request_threaded_irq(dev, irq, mbox_irq, mbox_thread, 0, "modem-mbox", wm);
+	if (ret)
+		return ret;
+
+	wm->misc.minor = MISC_DYNAMIC_MINOR;
+	wm->misc.name = "wisdom-modem";
+	wm->misc.fops = &wm_fops;
+	wm->misc.mode = 0600;
+	wm->misc.parent = dev;
+	return misc_register(&wm->misc);
+}
+
+static void wm_remove(struct platform_device *pdev)
+{
+	struct wm *wm = platform_get_drvdata(pdev);
+
+	misc_deregister(&wm->misc);
+}
+
+/* As Samsung's reboot notifier does */
+static void wm_shutdown(struct platform_device *pdev)
+{
+	struct wm *wm = platform_get_drvdata(pdev);
+
+	if (READ_ONCE(wm->state) >= BOOTING)
+		*(u32 *)(wm->mem + VSS_MAGIC) = 0;
+}
+
+static const struct of_device_id wm_of_match[] = {
+	{ .compatible = "wisdom,ss310ap" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, wm_of_match);
+
+static struct platform_driver wm_driver = {
+	.probe = wm_probe,
+	.remove = wm_remove,
+	.shutdown = wm_shutdown,
+	.driver = {
+		.name = "wisdom-modem",
+		.of_match_table = wm_of_match,
+		.dev_groups = wm_groups,
+		.suppress_bind_attrs = true,
+	},
+};
+module_platform_driver(wm_driver);
+
+MODULE_DESCRIPTION("SM-P205: start the SS310AP modem");
+MODULE_LICENSE("GPL");

@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Start the SS310AP modem with the firmware of this tablet.
+
+usage: wisdom-modem --check [--image FILE]
+       wisdom-modem --nv FILE [--image FILE]
+
+The firmware is read from the partition "radio". FILE of --nv is nv_data.bin of
+the partition "efs", with the IMEI and the radio calibration. Mount it so that
+nothing can be written, not even its journal, and never copy it elsewhere:
+
+    mount -o ro,noload /dev/disk/by-partlabel/efs /mnt
+
+Both are only read. See docs/MODEM.md.
+"""
+import argparse
+import fcntl
+import os
+import struct
+import sys
+
+DEVICE = "/dev/wisdom-modem"
+IMAGE = "/dev/disk/by-partlabel/radio"
+BASE = 0x40000000          # where the modem sees its memory
+LIMIT = 0x7000000          # the shared region starts here
+PREPARE, START, XCHG, WAIT = 0x5740, 0x40085741, 0xC0085742, 0x5743
+# request and answer: loader ready, download finished
+HANDSHAKE = (0x900D, 0xA00D), (0x9F00, 0xAF00)
+# offset in the memory of each part, as the stock boot daemon logged them
+PLACES = {"BOOT": 0, "MAIN": 0x10000, "VSS": 0x6900000, "NV": 0x6300000}
+
+
+def read_toc(f):
+    """The parts of a modem image: name -> (offset in file, in memory, size)."""
+    f.seek(0)
+    toc = f.read(0x200)
+    if len(toc) != 0x200 or toc[:4] != b"TOC\0":
+        raise ValueError("no table of contents, not a modem image")
+    parts = {}
+    for i in range(32, 0x200, 32):
+        name, b_off, m_off, size = struct.unpack_from("<12s3I", toc, i)
+        name = name.split(b"\0")[0].decode("ascii", "replace")
+        if name in PLACES:
+            parts[name] = b_off, m_off - BASE, size
+    for name, place in PLACES.items():
+        if name not in parts:
+            raise ValueError(f"no {name} in the image")
+        b_off, m_off, size = parts[name]
+        if m_off != place or not 0 < size <= LIMIT - m_off:
+            raise ValueError(f"unexpected place of {name}: {m_off:#x}, {size:#x} bytes")
+    spans = sorted(p[1:] for p in parts.values())
+    if any(a + n > b for (a, n), (b, _) in zip(spans, spans[1:])):
+        raise ValueError("the parts overlap")
+    return parts
+
+
+def read_part(f, offset, size, name):
+    f.seek(offset)
+    data = f.read(size)
+    if len(data) != size:
+        raise ValueError(f"{name} is cut short")
+    return data
+
+
+def read_nv(path, size):
+    with open(path, "rb") as f:
+        if not os.fstatvfs(f.fileno()).f_flag & os.ST_RDONLY:
+            raise ValueError(f"{path} is on a writable mount, use: mount -o ro,noload")
+        if os.fstat(f.fileno()).st_size != size:
+            raise ValueError(f"{path} is not {size} bytes long")
+        return read_part(f, 0, size, "NV")
+
+
+def boot(fd, parts, data):
+    fcntl.ioctl(fd, PREPARE)
+    for name in PLACES:
+        todo, offset = memoryview(data[name]), parts[name][1]
+        while todo:
+            n = os.pwrite(fd, todo[:1 << 20], offset)
+            todo, offset = todo[n:], offset + n
+    # As the stock daemon does, keep the signature check off the first CPU.
+    os.sched_setaffinity(0, os.sched_getaffinity(0) - {0} or {0})
+    print("checking the signature and starting the modem")
+    fcntl.ioctl(fd, START, struct.pack("<2I", parts["BOOT"][2], parts["MAIN"][2]))
+    for request, want in HANDSHAKE:
+        got = struct.unpack("<2I", fcntl.ioctl(fd, XCHG, struct.pack("<2I", request, 0)))[1]
+        print(f"request {request:#x}: answer {got:#x}")
+        if got != want:
+            raise ValueError(f"expected {want:#x}")
+    fcntl.ioctl(fd, WAIT)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--image", default=IMAGE)
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--check", action="store_true", help="only look at the image")
+    what.add_argument("--nv", help="nv_data.bin, on a read-only mount")
+    a = p.parse_args()
+    try:
+        with open(a.image, "rb") as f:
+            parts = read_toc(f)
+            for name, (b_off, m_off, size) in parts.items():
+                print(f"{name:5} file {b_off:#010x} memory {m_off:#010x} size {size:#x}")
+            if a.check:
+                return
+            data = {n: read_part(f, parts[n][0], parts[n][2], n)
+                    for n in PLACES if n != "NV"}
+        data["NV"] = read_nv(a.nv, parts["NV"][2])
+        fd = os.open(DEVICE, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            boot(fd, parts, data)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError) as e:
+        sys.exit(f"wisdom-modem: {e} (see dmesg)")
+    print("the modem runs")
+
+
+if __name__ == "__main__":
+    main()

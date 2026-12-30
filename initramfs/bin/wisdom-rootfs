@@ -6,8 +6,16 @@
 # shell, when there is none, when Volume Down is held, or with "wisdom.shell"
 # on the command line. Everything meant for that system goes to /run.
 log() { echo "wisdom-rootfs: $*" > /dev/kmsg; }
-no() { log "$*; staying in the built-in shell"; exit 1; }
+no() {
+	if [ -n "$disk" ]; then
+		blockdev --setro "$dev" || log "cannot restore read-only protection on $dev"
+		blockdev --setro "$disk" || log "cannot restore read-only protection on $disk"
+	fi
+	log "$*; staying in the built-in shell"
+	exit 1
+}
 dev=
+disk=
 for a in $(cat /proc/cmdline); do
 	case $a in
 	wisdom.shell) no "asked to" ;;
@@ -32,13 +40,22 @@ if [ -z "$dev" ]; then
 fi
 [ -n "$dev" ] || no "no partition with a system"
 mkdir -p /newroot
+
+# Even a read-only ext4 mount needs to write when replaying the journal.
+# Allow writes only for the selected Wisdom root partition on the eMMC.
+wisdom=; blkid "$dev" | grep -q 'LABEL="wisdom-root"' && wisdom=1
+block=${dev##*/}
+if [ -n "$wisdom" ] && [ -f "/sys/class/block/$block/partition" ] &&
+	[ "$(cat "/sys/class/block/${block%p*}/device/type" 2>/dev/null)" = MMC ]; then
+	disk=${dev%p*}
+	blockdev --setrw "$disk" && blockdev --setrw "$dev" || no "cannot enable writes on $dev"
+fi
 mount -o ro,noatime "$dev" /newroot || no "cannot mount $dev"
 [ -x /newroot/sbin/init ] || [ -L /newroot/sbin/init ] || { umount /newroot; no "no init on $dev"; }
 
 # Units of the Raspberry Pi image that expect Pi hardware, rewrite the card's
 # identity, or wait for a network. system.control outranks /etc.
 c=/run/systemd/system.control; u=/run/systemd/system; mkdir -p $c
-wisdom=; blkid "$dev" | grep -q 'LABEL="wisdom-root"' && wisdom=1
 [ -n "$wisdom" ] || for x in piradio-transmitter.service piradio-web.service raspotify.service \
 	rpi-eeprom-update.service sshswitch.service userconfig.service \
 	regenerate_ssh_host_keys.service cloud-init-local.service \
@@ -64,8 +81,7 @@ printf '[Login]\nHandlePowerKey=ignore\n' > /run/systemd/logind.conf.d/wisdom.co
 # except for the partition of a system that lives there. A partition can only be
 # written while the disk as a whole can.
 mkdir -p /run/udev/rules.d; keep=
-if [ -n "$wisdom" ] && [ "$(cat "/sys/class/block/$(echo "${dev##*/}" | sed 's/p[0-9]*$//')/device/type" 2>/dev/null)" = MMC ]; then
-	disk=${dev%p*}; blockdev --setrw "$disk"; blockdev --setrw "$dev"
+if [ -n "$disk" ]; then
 	keep="KERNEL!=\"${disk##*/}\", KERNEL!=\"${dev##*/}\", "
 fi
 echo "SUBSYSTEM==\"block\", KERNEL==\"mmcblk*\", ATTRS{type}==\"MMC\", ENV{UDISKS_IGNORE}=\"1\", ${keep}RUN+=\"/sbin/blockdev --setro /dev/%k\"" > /run/udev/rules.d/10-wisdom-emmc.rules

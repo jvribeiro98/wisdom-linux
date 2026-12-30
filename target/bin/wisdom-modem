@@ -11,7 +11,9 @@ nothing can be written, not even its journal, and never copy it elsewhere:
 
     mount -o ro,noload /dev/disk/by-partlabel/efs /mnt
 
-Both are only read. See docs/MODEM.md.
+Both are only read. The power management firmware first gets its frequency
+plugin, exynos7885_acpm_fvp.fw: the modem calls it, and without it that firmware
+crashes. See docs/MODEM.md.
 """
 import argparse
 import fcntl
@@ -23,6 +25,10 @@ DEVICE = "/dev/wisdom-modem"
 IMAGE = "/dev/disk/by-partlabel/radio"
 BASE = 0x40000000          # where the modem sees its memory
 LIMIT = 0x7000000          # the shared region starts here
+PLUGIN = "/sys/devices/platform/firmware:power-management/attach_fvp"
+PLUGIN_DONE = "/run/wisdom/acpm-fvp"      # it can only be loaded once
+FIRMWARE = "/opt/wisdom/firmware"
+FIRMWARE_PATH = "/sys/module/firmware_class/parameters/path"
 PREPARE, START, XCHG, WAIT = 0x5740, 0x40085741, 0xC0085742, 0x5743
 # request and answer: loader ready, download finished
 HANDSHAKE = (0x900D, 0xA00D), (0x9F00, 0xAF00)
@@ -90,6 +96,22 @@ def boot(fd, parts, data):
     fcntl.ioctl(fd, WAIT)
 
 
+def attach_plugin():
+    """Load the plugin that the modem calls in the power management firmware."""
+    if os.path.exists(PLUGIN_DONE):
+        return
+    with open(FIRMWARE_PATH, "w", encoding="ascii") as f:
+        f.write(FIRMWARE)
+    try:
+        with open(PLUGIN, "w", encoding="ascii") as f:
+            f.write("1")
+    except FileNotFoundError:
+        raise ValueError(f"no exynos7885_acpm_fvp.fw in {FIRMWARE}, see docs/FIRMWARE.md") from None
+    os.makedirs(os.path.dirname(PLUGIN_DONE), exist_ok=True)
+    with open(PLUGIN_DONE, "w", encoding="ascii"):
+        pass
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -108,6 +130,7 @@ def main():
             data = {n: read_part(f, parts[n][0], parts[n][2], n)
                     for n in PLACES if n != "NV"}
         data["NV"] = read_nv(a.nv, parts["NV"][2])
+        attach_plugin()
         fd = os.open(DEVICE, os.O_RDWR | os.O_CLOEXEC)
         try:
             boot(fd, parts, data)

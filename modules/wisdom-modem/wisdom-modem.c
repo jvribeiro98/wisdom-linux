@@ -138,6 +138,7 @@ static const struct {
 #define DATA_NORMAL	8
 #define DATA_CH		10
 #define DATA_QUEUE	64
+#define IPC_ID		1	/* messages */
 
 struct wm;
 struct wm_node {
@@ -325,7 +326,10 @@ static void data_receive(struct wm *wm, int id)
 	WRITE_ONCE(*ring_index(wm, id, WM_DL, false), wp);
 }
 
-/* Drop what arrives on channels that nobody reads, as the modem would stall. */
+/*
+ * Drop what arrives on channels that nobody reads, as the modem would stall.
+ * File requests stay, the modem waits for their answer.
+ */
 static void drain_unused(struct wm *wm)
 {
 	u32 rp, wp;
@@ -333,7 +337,8 @@ static void drain_unused(struct wm *wm)
 
 	for (id = 0; id < WM_NUM_CHANNELS; id++) {
 		for (i = 0; i < ARRAY_SIZE(wm->node); i++)
-			if (wm->node[i].id == id)
+			if (wm->node[i].id == id && (id != IPC_ID || !wm->init_end ||
+						     READ_ONCE(wm->node[i].open)))
 				break;
 		if (id != DATA_HIPRIO && id != DATA_NORMAL &&
 		    i == ARRAY_SIZE(wm->node) && !ring_get(wm, id, WM_DL, &rp, &wp))

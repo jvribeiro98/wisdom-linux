@@ -1,0 +1,11 @@
+[Unit]
+Description=Project Wisdom mobile internet
+After=NetworkManager.service wisdom-devices.service
+ConditionPathExists=/opt/wisdom/bin/wisdom-mobile
+
+# Not enabled: the switch on the desktop starts and stops it.
+[Service]
+PrivateMounts=yes
+ExecStart=/opt/wisdom/bin/wisdom-mobile
+ExecStopPost=/bin/rm -f /run/wisdom/mobile.json
+TimeoutStopSec=20

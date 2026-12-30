@@ -3,17 +3,27 @@
 """Check target/bin/wisdom-modemd with messages that the stock kernel logged."""
 import importlib.machinery
 import importlib.util
+import json
 import os
 import struct
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
 PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/bin/wisdom-modemd")
-loader = importlib.machinery.SourceFileLoader("wisdom_modemd", PATH)
-md = importlib.util.module_from_spec(importlib.util.spec_from_loader("wisdom_modemd", loader))
-loader.exec_module(md)
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+md = load("wisdom_modemd", PATH)
+sw = load("wisdom_mobile_switch", os.path.join(os.path.dirname(PATH), "wisdom-mobile-switch"))
 
 
 def hexa(text):
@@ -90,8 +100,44 @@ class Modemd(unittest.TestCase):
         tell(0x0D09, bytes([1, 0, 0, 192, 0, 2, 7, 192, 0, 2, 53, 0, 0, 0, 0]) + bytes(12))
         self.modem.hang_up()
         self.assertEqual(calls, [("up", "192.0.2.7", ["192.0.2.53"]), ("down",)])
-        self.assertEqual(self.sent[-1][1][8:13], b"\x0d\x04\x03\x00\x01")
+        self.assertEqual([d[8:13] for _, d in self.sent[-2:]],     # then the radio off
+                         [b"\x0d\x04\x03\x00\x01", b"\x01\x07\x01\x01\x00"])
         self.assertNotIn("192.0.2.7", "".join(self.lines))
+
+    def test_lost_connection(self):
+        self.modem.connect(b"example", b"", b"", False, mock.Mock())
+        self.modem.registered = 2
+        self.modem.dial()
+        self.modem.connected = True
+        self.modem.on_ipc(md.frame(235, hexa("0b0001000d1003 01030000")))
+        self.assertEqual((self.modem.connected, self.modem.dialled), (False, False))
+        self.modem.link.down.assert_called_once_with()
+        self.sent.clear()
+        self.modem.on_ipc(md.frame(235, hexa("0a000100080503 040302")))
+        self.assertEqual([d[8:10] for _, d in self.sent], [b"\x0d\x01", b"\x0d\x04"])
+
+    def test_radio_comes_back(self):
+        off = hexa("f8eb0c0008002d00010703 01")
+        self.modem.on_ipc(off)
+        self.assertEqual(self.sent, [])                     # not asked to connect
+        self.modem.connect(b"example", b"", b"", False, None)
+        self.modem.on_ipc(off)
+        self.assertEqual(self.sent[0][1][8:], hexa("0107010202"))
+
+    def test_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.modem.status = os.path.join(d, "s")
+            self.modem.on_ipc(md.frame(235, hexa("0a000100080503 210302")))
+            with open(self.modem.status, encoding="ascii") as f:
+                status = json.load(f)
+        self.assertEqual(set(status), {"connected", "sim", "data", "bars"})
+        text = sw.TEXT["pt"]
+        self.assertEqual(sw.describe(text, "active", status), "Conectando…")
+        status.update(connected=True, bars="4")
+        self.assertEqual(sw.describe(text, "active", status), "Conectada · 4G · Sinal 4")
+        self.assertEqual(sw.describe(text, "inactive", None), "Desligada")
+        self.assertEqual(sw.describe(text, "active", dict(status, sim="no card")), "Sem chip")
+        self.assertEqual({frozenset(t) for t in sw.TEXT.values()}, {frozenset(text)})
 
     def test_no_connection(self):
         self.modem.registered = 6

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mobile internet
+Name[pt_BR]=Internet do chip
+Name[es]=Internet móvil
+Exec=/opt/wisdom/bin/wisdom-mobile-switch
+Icon=network-cellular-connected
+Categories=Network;Settings;

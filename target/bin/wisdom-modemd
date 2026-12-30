@@ -5,22 +5,25 @@ connect to the mobile internet when asked to.
 
 usage: wisdom-modemd --nv FILE [--seconds N]
                      [--connect APN [--user NAME --password WORD]
-                      [--netns NAME] [--roaming]]
+                      [--netns NAME] [--roaming]] [--status FILE]
 
 Start the modem with wisdom-modem first. FILE is the same nv_data.bin, on a
 read-only mount. The modem reads and writes it through this program; what it
 writes stays in memory and is lost at the end, nothing reaches the partition.
 
-Without --connect it only asks. With it, wwan0 gets the address that the network
-gives and a default route, until the program ends; inside a network namespace,
-made beforehand, only what runs there can use up data. The name servers go to
-/run/wisdom-modem.resolv. There are no calls and no messages. The IMEI, the
+Without --connect it only asks. With it, NetworkManager sets wwan0 up with what
+the network gives, after any other connection in the order of preference, until
+the program ends and turns the radio off. With --netns, wwan0 is instead set up
+in that network namespace, made beforehand, so that only what runs there can use
+up data; the name servers go to /run/wisdom-modem.resolv. There are no calls and no messages. The IMEI, the
 number, the SIM, the cell and the address are never printed. See docs/MODEM.md.
 """
 import argparse
 import ipaddress
+import json
 import os
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -30,7 +33,9 @@ IPC, RFS = "/dev/wisdom-modem-ipc0", "/dev/wisdom-modem-rfs0"
 CH_IPC, CH_RFS = 235, 245
 START, FLAGS, PADDING, EXT_LEN, MULTI = 0xF8, 0x07, 0x04, 0x02, 0x03
 MAX_FRAME = 2048
-GET, SET = 2, 3
+EXEC, GET, SET = 1, 2, 3
+RADIO_OFF, RADIO_ON = b"\x01\x00", b"\x02\x02"
+PROFILE = "wisdom-mobile"
 LINK, RESOLV = "wwan0", "/run/wisdom-modem.resolv"
 CID = 1                    # wwan0 carries the first connection
 IPV4 = 2
@@ -42,9 +47,9 @@ REGISTRATION = {1: "not registered", 2: "registered, home network", 3: "searchin
 DOMAIN = {2: "voice", 3: "data"}
 POWER = {1: "radio off", 2: "radio on"}
 # Group and index, then the data: SIM, power, registration of data and voice,
-# serving network. The stock radio interface layer asks for these too.
+# serving network, domains and network mode. The stock radio interface layer asks for these too.
 QUERIES = ((0x0501, b""), (0x0107, b""), (0x0805, b"\xff\x03"),
-           (0x0805, b"\xff\x02"), (0x0803, b""))
+           (0x0805, b"\xff\x02"), (0x0803, b""), (0x0808, b""), (0x080A, b""))
 
 
 def unframe(frame, channel, parts):
@@ -124,15 +129,39 @@ def addresses(d):
     return ip, [n for n in dns if not n.is_unspecified]
 
 
+class Managed:
+    """The network side of the connection, given to NetworkManager.
+
+    Other connections come first and the profile only lives in memory.
+    """
+
+    def nmcli(self, *args, check=True):
+        subprocess.run(["nmcli", "--wait", "10", "connection", *args], check=check,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=None if check else subprocess.DEVNULL)
+
+    def up(self, address, dns):
+        self.down()
+        self.nmcli("add", "save", "no", "type", "generic", "con-name", PROFILE,
+                   "ifname", LINK, "autoconnect", "no", "connection.metered", "yes",
+                   "ipv4.method", "manual", "ipv4.addresses", f"{address}/32",
+                   "ipv4.routes", "0.0.0.0/0", "ipv4.route-metric", "2000",
+                   "ipv4.dns", ",".join(map(str, dns)), "ipv4.dns-priority", "200",
+                   "ipv6.method", "disabled")
+        self.nmcli("up", PROFILE)
+
+    def down(self):
+        self.nmcli("delete", PROFILE, check=False)
+
+
 class Link:
-    """The network side of the connection."""
+    """The network side of the connection, in a network namespace."""
 
     def __init__(self, netns):
         self.netns = netns
 
     def ip(self, *args, check=True):
-        where = ["-n", self.netns] if self.netns else []
-        subprocess.run(["ip", *where, *args], check=check, stdin=subprocess.DEVNULL)
+        subprocess.run(["ip", "-n", self.netns, *args], check=check, stdin=subprocess.DEVNULL)
 
     def up(self, address, dns):
         self.ip("address", "replace", f"{address}/32", "dev", LINK)
@@ -160,6 +189,8 @@ def decode(command, d):
         if command == 0x0805:
             return (DOMAIN.get(d[1], f"domain {d[1]}"),
                     REGISTRATION.get(d[2], f"state {d[2]:#x}") + f", technology {d[0]:#x}")
+        if command in (0x0808, 0x080A):
+            return "domains" if command == 0x0808 else "network mode", f"{d[0]:#x}"
         if command == 0x0803:
             plmn = d[3:9].rstrip(b"#\0 ").decode("ascii")
             return "network", plmn if plmn.isdigit() and plmn.strip("0") else "none"
@@ -173,11 +204,18 @@ class Modem:
         self.ipc, self.rfs, self.nv, self.show = ipc, rfs, nv, show
         self.parts, self.files, self.file = {}, {}, b""
         self.sequence, self.state = 0, {}
-        self.want, self.dialled, self.registered = None, False, 0
-        self.roaming, self.link = False, None
+        self.want, self.attached, self.dialled, self.registered = None, False, False, 0
+        self.roaming, self.link, self.connected = False, None, False
+        self.status = None
 
     def connect(self, apn, user, password, roaming, link):
         self.want, self.roaming, self.link = (apn, user, password), roaming, link
+
+    def attach(self):
+        """LTE wants the APN before the modem registers on the network."""
+        if self.want and not self.attached:
+            self.attached = True
+            self.ask(0x0D14, attach_profile(*self.want), SET)
 
     def dial(self):
         """Connect once the network has let us in for data."""
@@ -189,15 +227,35 @@ class Modem:
             raise ValueError("abroad or on a foreign network, not connecting without --roaming")
         apn, user, password = self.want
         self.show("connecting")
-        self.ask(0x0D14, attach_profile(apn, user, password), SET)
+        self.attach()
         self.ask(0x0D01, define_context(apn), SET)
         self.ask(0x0D04, activate_context(1, user, password), SET)
+
+    def lost(self):
+        """The network ended it: dial again at the next word that it has us."""
+        self.link.down()
+        self.connected = self.dialled = False
+        self.show("connection lost")
 
     def hang_up(self):
         if self.dialled:
             self.link.down()
             self.ask(0x0D04, activate_context(0), SET)
+            self.connected = False
             self.show("disconnected")
+        if self.want:
+            self.want = None
+            self.ask(0x0107, RADIO_OFF, EXEC)
+
+    def report(self):
+        """For the switch on the desktop; nothing here identifies the owner."""
+        if not self.status:
+            return
+        with open(self.status + ".new", "w", encoding="ascii") as f:
+            json.dump({"connected": self.connected, "sim": self.state.get("sim", ""),
+                       "data": self.state.get("data", ""), "bars": self.state.get("bars", "")}, f)
+        os.chmod(self.status + ".new", 0o644)
+        os.replace(self.status + ".new", self.status)
 
     def ask(self, command, data=b"", kind=GET):
         self.sequence = self.sequence % 255 + 1
@@ -219,12 +277,21 @@ class Modem:
             return
         if command == 0x0D09 and self.dialled:
             self.link.up(*addresses(body))
+            self.connected = True
             self.show("connected")
+            self.report()
             return
         if command == 0x0D10 and len(body) >= 3:
             self.show(f"connection {body[0]}: status {body[1]}, cause {body[2]}")
+            if self.connected and body[0] == CID and body[1] in (0, 3):
+                self.lost()
+                self.report()
             return
         name, value = decode(command, body)
+        if name == "sim" and body[0] in (0x00, 0x82, 0x83):
+            self.attach()
+        if command == 0x0107 and body[0] == 1 and self.want:
+            self.ask(0x0107, RADIO_ON, EXEC)    # off since the last time
         if name == "data":
             self.registered = body[2]
             self.dial()
@@ -233,6 +300,7 @@ class Modem:
         elif self.state.get(name) != value:
             self.state[name] = value
             self.show(f"{name}: {value}")
+            self.report()
 
     def on_rfs(self, raw):
         """A file request goes on over as many frames as its length needs."""
@@ -261,12 +329,12 @@ class Modem:
         raise ValueError("the modem does not take the file answer")
 
 
-def run(modem, seconds):
+def run(modem, seconds, until=lambda: False):
     poll = select.poll()
     poll.register(modem.ipc, select.POLLIN)
     poll.register(modem.rfs, select.POLLIN)
     end, next_ask = time.monotonic() + seconds, time.monotonic() + 3
-    while time.monotonic() < end:
+    while time.monotonic() < end and not until():
         for fd, events in poll.poll(500):
             if events & (select.POLLERR | select.POLLHUP):
                 raise ValueError("the modem stopped")
@@ -299,10 +367,12 @@ def main():
     p.add_argument("--connect", metavar="APN", help="connect to the mobile internet")
     p.add_argument("--user", default="")
     p.add_argument("--password", default="")
+    p.add_argument("--status", help="file for the state of the connection")
     p.add_argument("--netns", help="network namespace that holds wwan0")
     p.add_argument("--roaming", action="store_true", help="connect on a foreign network too")
     a = p.parse_args()
     began = time.monotonic()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     def show(text):
         print(f"{time.monotonic() - began:7.2f} {text}", flush=True)
@@ -314,13 +384,17 @@ def main():
             nv = bytearray(f.read())
         flags = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC
         modem = Modem(os.open(IPC, flags), os.open(RFS, flags), nv, show)
+        modem.status = a.status
         if a.connect:
             modem.connect(field(a.connect, 100), field(a.user, 32), field(a.password, 32),
-                          a.roaming, Link(a.netns))
+                          a.roaming, Link(a.netns) if a.netns else Managed())
         try:
             run(modem, a.seconds)
         finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             modem.hang_up()
+            if a.connect:       # it may still have files to write
+                run(modem, 5, lambda: modem.state.get("radio") == POWER[1])
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, subprocess.CalledProcessError) as e:

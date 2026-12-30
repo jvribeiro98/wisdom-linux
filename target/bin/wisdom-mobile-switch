@@ -1,0 +1,128 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""A window with a switch for the mobile internet and what it is doing."""
+import json
+import locale
+import subprocess
+
+UNIT = "wisdom-mobile.service"
+STATUS = "/run/wisdom/mobile.json"
+COUNTERS = "/sys/class/net/wwan0/statistics/"
+TEXT = {
+    "en": dict(title="Mobile internet", off="Off", starting="Turning on…", stopping="Turning off…",
+               search="Looking for the network…", connecting="Connecting…", on="Connected",
+               nosim="No SIM card", pin="The SIM card asks for its PIN",
+               fail="It did not work. Restart the tablet and try again.",
+               signal="Signal", used="Used since the tablet was turned on"),
+    "pt": dict(title="Internet do chip", off="Desligada", starting="Ligando…", stopping="Desligando…",
+               search="Procurando a rede…", connecting="Conectando…", on="Conectada",
+               nosim="Sem chip", pin="O chip pede o PIN",
+               fail="Não deu certo. Reinicie o tablet e tente de novo.",
+               signal="Sinal", used="Uso desde que o tablet foi ligado"),
+    "es": dict(title="Internet móvil", off="Apagada", starting="Encendiendo…", stopping="Apagando…",
+               search="Buscando la red…", connecting="Conectando…", on="Conectada",
+               nosim="Sin tarjeta SIM", pin="La tarjeta SIM pide el PIN",
+               fail="No funcionó. Reinicie la tableta e inténtelo de nuevo.",
+               signal="Señal", used="Uso desde que se encendió la tableta"),
+}
+GENERATIONS = {0x0: "2G", 0x1: "2G", 0x2: "2G", 0x3: "2G", 0x4: "3G", 0x21: "4G"}
+
+
+def describe(text, active, status):
+    """The line under the switch."""
+    if active == "failed":
+        return text["fail"]
+    if active == "deactivating":
+        return text["stopping"]
+    if active not in ("active", "activating"):
+        return text["off"]
+    if not status:
+        return text["starting"]
+    if status["sim"] in ("no card", "card error"):
+        return text["nosim"]
+    if status["sim"].startswith("locked"):
+        return text["pin"]
+    registered = status["data"].startswith("registered")
+    if not status["connected"]:
+        return text["connecting"] if registered else text["search"]
+    line = text["on"]
+    if registered:
+        line += " · " + GENERATIONS.get(int(status["data"].rsplit(" ", 1)[1], 16), "?")
+    if status["bars"]:
+        line += f" · {text['signal']} {status['bars']}"
+    return line
+
+
+def amount(size):
+    return f"{size / 1e6:.1f} MB" if size < 1e9 else f"{size / 1e9:.2f} GB"
+
+
+def read_status():
+    try:
+        with open(STATUS, encoding="ascii") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def used():
+    try:
+        total = 0
+        for name in ("rx_bytes", "tx_bytes"):
+            with open(COUNTERS + name, encoding="ascii") as f:
+                total += int(f.read())
+        return total
+    except (OSError, ValueError):
+        return 0
+
+
+def main():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib, Gtk
+    text = TEXT.get((locale.getlocale()[0] or "en")[:2], TEXT["en"])
+    window = Gtk.Window(title=text["title"], resizable=False, icon_name="network-cellular-connected",
+                        window_position=Gtk.WindowPosition.CENTER)
+    window.connect("destroy", Gtk.main_quit)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin=32)
+    row, name, switch = Gtk.Box(spacing=48), Gtk.Label(xalign=0), Gtk.Switch(valign=Gtk.Align.CENTER)
+    name.set_markup(f"<span size='x-large'>{text['title']}</span>")
+    switch.set_size_request(120, 52)
+    line, count = Gtk.Label(xalign=0, wrap=True, max_width_chars=40), Gtk.Label(xalign=0)
+    row.pack_start(name, True, True, 0)
+    row.pack_end(switch, False, False, 0)
+    for widget in (row, line, count):
+        box.add(widget)
+    window.add(box)
+    busy = [False]
+
+    def active():
+        return subprocess.run(["systemctl", "is-active", UNIT], capture_output=True,
+                              text=True, check=False).stdout.strip()
+
+    def refresh():
+        state = active()
+        busy[0] = True
+        switch.set_active(state in ("active", "activating"))
+        busy[0] = False
+        line.set_text(describe(text, state, read_status()))
+        count.set_text(f"{text['used']}: {amount(used())}")
+        return True
+
+    def toggled(_, on):
+        if not busy[0]:
+            subprocess.run(["systemctl", "--no-block", "--no-ask-password",
+                            "start" if on else "stop", UNIT], check=False)
+            line.set_text(text["starting" if on else "stopping"])
+        return False
+
+    switch.connect("state-set", toggled)
+    refresh()
+    GLib.timeout_add(1500, refresh)
+    window.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    locale.setlocale(locale.LC_ALL, "")
+    main()

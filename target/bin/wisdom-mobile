@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Connect to the mobile internet, until stopped: see wisdom-mobile.service.
+B=/opt/wisdom; L=$B/bin/wisdom-load; C=/etc/wisdom/mobile.conf; E=/run/wisdom/efs
+S=/sys/bus/platform/devices/12080000.modem
+APN=; APN_USER=; APN_PASSWORD=; ROAMING=no
+[ -r $C ] && . $C
+[ -n "$APN" ] || { echo "no APN in $C, see docs/MODEM.md"; exit 1; }
+[ -d $S ] || $L modem.dtbo || exit 1
+$L wisdom-modem || exit 1
+# The unit has mounts of its own: nothing else sees this one, never writable.
+mkdir -p $E && mount -t ext4 -o ro,noload /dev/disk/by-partlabel/efs $E || exit 1
+case $(cat $S/state) in
+online*) ;;
+offline*) $B/bin/wisdom-modem --nv $E/nv_data.bin >/dev/null || exit 1 ;;
+*) echo "the modem stopped, restart the tablet"; exit 1 ;;
+esac
+set -- --nv $E/nv_data.bin --status /run/wisdom/mobile.json --connect "$APN"
+[ -z "$APN_USER" ] || set -- "$@" --user "$APN_USER" --password "$APN_PASSWORD"
+[ "$ROAMING" != yes ] || set -- "$@" --roaming
+exec $B/bin/wisdom-modemd "$@"

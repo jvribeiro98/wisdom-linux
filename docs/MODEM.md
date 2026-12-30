@@ -120,7 +120,8 @@ ver [Quando o sinal cai](#quando-o-sinal-cai).
 Teste de 2026-12-29, em 3G e sem usuário nem senha, com o Wi-Fi desligado e a
 CPU em carga variável: conexão em cerca de 11 s após ligar; ping de 37 a 53 ms;
 25 MB recebidos a 5,5 Mbit/s e 3 MB enviados a 2,2 Mbit/s, sem perda na
-interface. `[CONFIRMADO]` Gasto de bateria e uso por horas não foram medidos.
+interface. `[CONFIRMADO]` Uso por horas não foi medido. O gasto de bateria está
+em [POWER.md](POWER.md#23-consumo-na-bateria).
 
 ### 4G
 

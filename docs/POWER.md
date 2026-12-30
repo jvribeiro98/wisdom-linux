@@ -51,6 +51,31 @@ carga. O que vale é o que o S-Boot deixou configurado. `[CONFIRMADO]` Na USB do
 PC a corrente fica perto de 0 mA parado e negativa em uso. Medições no carregador
 de parede ainda faltam.
 
+### 2.3 Consumo na bateria
+
+Medido em 2026-12-29 sem cabo, com a bateria entre 98 e 100 %, brilho 51 de 255 e
+o chip em 3G com sinal 4. `[CONFIRMADO]` São médias de 1 a 4 minutos, lidas no
+medidor. As horas são uma conta com a capacidade de fábrica (4200 mAh, 3,85 V
+nominais), não um teste até o fim.
+
+| Situação | Consumo | Horas |
+|---|---|---|
+| tela apagada, chip conectado e parado | 0,38 W | 42 |
+| tela apagada, Wi-Fi conectado e parado | 0,5 W | 32 |
+| tela ligada, chip conectado e parado | 1,16 W | 14 |
+| tela ligada, sem Wi-Fi e sem modem | 1,24 W | 13 |
+| tela ligada, Wi-Fi conectado e parado | 1,3 W | 12 |
+| Firefox abrindo uma página a cada 15 s pelo chip | 3,0 W | 5 |
+
+Com a tela ligada, o chip parado gastou 0,03 W a mais que o mesmo tablet com ele
+desligado pela chave (1,13 W), perto do erro da medida. O valor sem modem é maior
+porque foi o primeiro da série; a diferença não vem do modem `[INFERIDO]`. Os
+3,0 W somam tela, CPU, GPU e rádio, e a parte de cada um não foi separada. Não
+foram medidos: o tablet sozinho com a tela apagada, vídeo, 4G e sinal fraco.
+
+Sem cabo, `/sys/class/udc/*/state` continua `configured`; para saber se o cabo
+saiu, olhe a corrente da bateria.
+
 **Segurança física em kernel experimental:**
 
 - Sem driver de carregador, o tablet pode não carregar ou carregar sem limite de

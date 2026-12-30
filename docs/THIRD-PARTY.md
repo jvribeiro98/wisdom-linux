@@ -17,6 +17,7 @@ tinha licença clara ficou **fora** e está listado no fim.
 | Driver do medidor S2MU004 | kernel stock Samsung, via `zrn-s2mu004-fg.c` do ztOS | GPL-2.0 | `modules/wisdom-battery/` (GPL-2.0) |
 | Driver do codec/ABOX/amp | kernel stock Samsung | GPL-2.0 | `modules/wisdom-sound/` e base fixada |
 | `drivers/misc/modem_v1`, `drivers/misc/mcu_ipc`, `cal-if` (parte do modem) | kernel stock Samsung | GPL-2.0 | `modules/wisdom-modem/` (sequência, registradores, mensagens e layout da memória) |
+| Formato das mensagens do modem | `libsamsung-ipc` (Replicant; fork `manoedinata/libsamsung-ipc`, `bba6a0d5`) | GPL-2.0-or-later | `target/bin/wisdom-modemd` (números e campos; nenhum código copiado) |
 | `drivers/sensors/veml3328.c` | kernel stock Samsung | GPL-2.0 | `modules/wisdom-light/` (fórmula e registradores) |
 | `drivers/input/wacom/wacom_i2c.c` | kernel stock Samsung | GPL-2.0 | `modules/wisdom-pen/` (formatos de pacote e sequência) |
 | `tfa_init.c` | kernel stock Samsung/NXP | GPL-2.0 | `modules/wisdom-sound/wisdom-amp.c` (valores de registrador) |

@@ -1,8 +1,8 @@
 # MODEM.md — SS310AP (Shannon)
 
-> **Estado atual:** o modem liga e responde `CP_START` no aparelho
-> `[CONFIRMADO]` (2026-12-29, um teste, pelo console do initramfs). Ainda não há
-> sinal, dados, SMS nem voz.
+> **Estado atual:** o modem liga, lê o chip, registra na rede (voz e dados) e
+> informa operadora e sinal `[CONFIRMADO]` (2026-12-29). Ainda não há internet
+> móvel, SMS nem ligações.
 
 Marcação: `[CONFIRMADO]` aparece no log do kernel original deste modelo, no
 device tree original ou no teste no aparelho; `[INFERIDO]` vem só do fonte da Samsung; `[HIPÓTESE]`
@@ -15,8 +15,10 @@ ainda precisa do aparelho.
 | `modules/wisdom-modem/` | driver: verificação da assinatura pelo EL3, energia, mailbox, memória compartilhada |
 | `overlays/modem.dtso` | endereços, interrupções e GPIOs, iguais aos do device tree original |
 | `target/bin/wisdom-modem` | lê o firmware da partição `radio` e conduz a partida; faz o papel do `cbd` |
+| `target/bin/wisdom-modemd` | atende o modem ligado e mostra chip, rede e sinal; só faz perguntas |
 | `tests/modem_layout.c` | compara os anéis de memória com os que o kernel original registrou |
 | `tests/test_modem_loader.py` | testa o carregador com uma imagem inventada e um driver simulado |
+| `tests/test_modemd.py` | testa o `wisdom-modemd` com mensagens do log original |
 
 Nada disso inicia sozinho no boot.
 
@@ -49,8 +51,35 @@ Os tamanhos são lidos do índice (`TOC`) no começo da partição `radio`.
 O nível ativo das interrupções 19 e 217 é `[INFERIDO]`: o device tree original
 não o informa.
 
-O driver para no passo 6. `INIT_END` só deve ser enviado quando houver um
-programa atendendo os canais de RIL e de arquivos.
+7. Quando um programa abre `/dev/wisdom-modem-ipc0` e `/dev/wisdom-modem-rfs0`,
+   o driver grava a tabela de clocks e a calibração ETDAC (fusível `0x1000902c`,
+   lido pelo EL3) e manda `INIT_END`. O valor lido é o mesmo do log original.
+   `[CONFIRMADO]`
+
+## Mensagens
+
+Cada leitura ou escrita nesses dispositivos é um quadro SIPC5 inteiro. No canal
+235 vai o protocolo da Samsung, com cabeçalho de 7 bytes: tamanho (16 bits),
+sequência, sequência respondida, grupo, índice e tipo. Tipos do lado do tablet:
+1 executar, 2 perguntar, 3 ajustar. `[CONFIRMADO]` no log.
+
+| Mensagem | Conteúdo |
+|---|---|
+| `05 01` | chip: `80` ausente, `00` pronto, `82` iniciado, `83` agenda lida |
+| `01 07` | rádio: 1 desligado, 2 ligado |
+| `08 05` | registro: tecnologia, domínio (2 voz, 3 dados), estado |
+| `08 03` | operadora, em ASCII a partir do 4º byte |
+| `07 06` | sinal: dBm sem o sinal negativo, nível de 0 a 31 `[INFERIDO]` |
+| `80 01` | confirmação; código `0x8000` é aceito |
+
+No canal 245 o modem lê e grava o NV (`42 01` e `42 02` na `libsamsung-ipc`). Um
+pedido maior que um quadro continua nos seguintes. O pedido `0x11` é
+`DESCONHECIDO` e fica sem resposta. A gravação em pedaços foi testada só no PC.
+
+O `wisdom-modemd` aplica as gravações só numa cópia em memória, perdida no fim;
+a partição `efs` nunca muda. Ele não mostra IMEI, número, dados do chip nem a
+célula. Pare-o e o modem fica sem quem o atenda: chamadas e SMS que chegarem ao
+chip não aparecem em lugar nenhum.
 
 ## Cuidados
 
@@ -78,6 +107,7 @@ mount -o ro,noload /dev/disk/by-partlabel/efs /mnt
 /opt/wisdom/bin/wisdom-load modem.dtbo
 /opt/wisdom/bin/wisdom-load wisdom-modem
 /opt/wisdom/bin/wisdom-modem --nv /mnt/nv_data.bin
+/opt/wisdom/bin/wisdom-modemd --nv /mnt/nv_data.bin --seconds 60
 umount /mnt
 cat /sys/bus/platform/devices/12080000.modem/state
 ```
@@ -98,19 +128,24 @@ CP_START, the modem runs
 Da partida ao `CP_START` passaram cerca de 1,1 s. O módulo desse teste foi
 compilado com o clang 19 do Android NDK, não com o compilador do projeto.
 
+No mesmo dia, já no Debian e com um chip no tablet, o modem aceitou o chip em
+cerca de 3 s e registrou voz e dados na rede da operadora em menos de um minuto e
+meio, com sinal entre −87 e −94 dBm.
+
 ## Testes no PC
 
 ```sh
 cc -o /tmp/t tests/modem_layout.c && /tmp/t
 python3 tests/test_modem_loader.py
+python3 tests/test_modemd.py
 ```
 
 ## Próximas etapas
 
 1. `CP_START` no aparelho: feito.
-2. Estado do SIM, registro na rede e sinal, pelos canais 235 e 236.
+2. Estado do SIM, registro na rede e sinal, pelo canal 235: feito.
 3. Dados móveis, pelos canais 10 e 11.
 4. SMS e, por último, voz, que depende do áudio.
 
-As etapas 2 a 4 exigem um substituto livre para a RIL da Samsung. Não há um
-confirmado para este modem.
+As etapas 3 e 4 exigem mais do substituto da RIL da Samsung que o
+`wisdom-modemd` começa.

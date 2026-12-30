@@ -4,9 +4,9 @@ All notable changes to this repository. Dates are ISO 8601.
 
 ## Unreleased
 
-- Add a driver, an overlay and a loader that start the SS310AP modem up to
-  `CP_START`. It reached `CP_START` on the development tablet; no signal,
-  data, SMS or calls yet. See [docs/MODEM.md](docs/MODEM.md).
+- Add a driver, an overlay, a loader and a small service for the SS310AP modem.
+  On the development tablet it reads the SIM, registers on the network and
+  reports the signal; no packet data, SMS or calls yet. See [docs/MODEM.md](docs/MODEM.md).
 
 ## 2026-12-13 — first public snapshot
 

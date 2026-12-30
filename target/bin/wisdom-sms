@@ -1,0 +1,254 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""A window with the text messages that the modem received, newest first.
+
+wisdom-modemd keeps them as they came (3GPP TS 23.040), this only reads them.
+"""
+import datetime
+import json
+import locale
+
+FILE = "/var/lib/wisdom/sms/messages.jsonl"
+TEXT = {
+    "en": dict(title="Messages", none="No messages yet.\nThey arrive while “Mobile internet” is on.",
+               part="[a part of this message has not arrived]",
+               data="[this message is not text; picture messages are not supported]",
+               bad="[this message could not be read]", denied="You may not read the messages."),
+    "pt": dict(title="Mensagens", none="Nenhuma mensagem ainda.\nElas chegam com a “Internet do chip” ligada.",
+               part="[falta chegar uma parte desta mensagem]",
+               data="[esta mensagem não é texto; fotos por mensagem não funcionam]",
+               bad="[não deu para ler esta mensagem]", denied="Você não pode ler as mensagens."),
+    "es": dict(title="Mensajes", none="Aún no hay mensajes.\nLlegan con “Internet móvil” encendida.",
+               part="[falta una parte de este mensaje]",
+               data="[este mensaje no es texto; los mensajes con fotos no funcionan]",
+               bad="[no se pudo leer este mensaje]", denied="No puede leer los mensajes."),
+}
+# 3GPP TS 23.038: the default alphabet, its extension and the Portuguese one
+GSM = ("@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
+       "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà")
+SHIFT = {0x0A: "\n", 0x14: "^", 0x28: "{", 0x29: "}", 0x2F: "\\", 0x3C: "[", 0x3D: "~",
+         0x3E: "]", 0x40: "|", 0x65: "€"}
+PORTUGUESE = SHIFT | {
+    0x05: "ê", 0x09: "ç", 0x0B: "Ô", 0x0C: "ô", 0x0E: "Á", 0x0F: "á", 0x12: "Φ", 0x13: "Γ",
+    0x15: "Ω", 0x16: "Π", 0x17: "Ψ", 0x18: "Σ", 0x19: "Θ", 0x1F: "Ê", 0x41: "À", 0x49: "Í",
+    0x4F: "Ó", 0x55: "Ú", 0x5B: "Ã", 0x5C: "Õ", 0x61: "Â", 0x69: "í", 0x6F: "ó", 0x75: "ú",
+    0x7B: "ã", 0x7C: "õ", 0x7F: "â"}
+
+
+def septets(data, count, skip=0):
+    """The 7-bit characters of packed data, after the first skip of them."""
+    bits = int.from_bytes(data, "little")
+    return [bits >> 7 * i & 0x7F for i in range(skip, min(count, len(data) * 8 // 7))]
+
+
+def gsm_text(codes, shift=None):
+    out, escaped = "", False
+    for c in codes:
+        if escaped:
+            out += (shift or SHIFT).get(c, GSM[c])
+            escaped = False
+        elif c == 0x1B:
+            escaped = True
+        else:
+            out += GSM[c]
+    return out
+
+
+def digits(data):
+    """Digits in swapped halves of bytes."""
+    return "".join("0123456789*#abc"[n] for b in data for n in (b & 15, b >> 4) if n != 15)
+
+
+def address(kind, count, data):
+    if kind & 0x70 == 0x50:
+        return gsm_text(septets(data, count * 4 // 7)).strip()
+    return ("+" if kind & 0x70 == 0x10 else "") + digits(data)
+
+
+def timestamp(d):
+    """Seconds since 1970, or None if the network sent no proper time."""
+    try:
+        year, month, day, hour, minute, second = (int(digits(d[i:i + 1])) for i in range(6))
+        zone = (d[6] & 7) * 10 + (d[6] >> 4)
+        delta = datetime.timedelta(minutes=15 * (-zone if d[6] & 8 else zone))
+        when = datetime.datetime(2000 + year, month, day, hour, minute, second,
+                                 tzinfo=datetime.timezone(delta))
+        return int(when.timestamp())
+    except (ValueError, OverflowError):
+        return None
+
+
+def alphabet(coding):
+    """gsm, data or ucs2, from the data coding scheme."""
+    if coding & 0x80 == 0:                  # general, or marked for deletion
+        if coding & 0x20:
+            return "data"                   # compressed, nobody uses it
+        return ("gsm", "data", "ucs2", "gsm")[coding >> 2 & 3]
+    if coding >> 4 in (0xC, 0xD):
+        return "gsm"
+    if coding >> 4 == 0xE:
+        return "ucs2"
+    return "data" if coding >> 4 == 0xF and coding & 4 else "gsm"
+
+
+def headers(d):
+    """The elements of a user data header."""
+    found, i = {}, 0
+    while i + 2 <= len(d):
+        found[d[i]] = d[i + 2:i + 2 + d[i + 1]]
+        i += 2 + d[i + 1]
+    return found
+
+
+def decode(raw):
+    """One received message: sender, time, text (None if it has none) and part.
+
+    The part is (reference, how many, which one), or None. Text of a part in
+    UCS-2 stays as bytes, a character may be split between two of them.
+    """
+    d = raw[1 + raw[0]:]                    # after the address of the centre
+    first = d[0]
+    if first & 3 != 0:
+        raise ValueError("not a received message")
+    n = 3 + (d[1] + 1) // 2
+    sender = address(d[2], d[1], d[3:n])
+    protocol, coding, stamp, length = d[n], d[n + 1], d[n + 2:n + 9], d[n + 9]
+    data, kind = d[n + 10:], alphabet(coding)
+    size = (length * 7 + 7) // 8 if kind == "gsm" else length
+    if len(data) < size:
+        raise ValueError("cut short")
+    data, header, extra = data[:size], 0, {}
+    if first & 0x40:
+        header = data[0] + 1
+        extra = headers(data[1:header])
+    part = None
+    if len(extra.get(0x00, b"")) == 3:
+        part = tuple(extra[0x00])
+    elif len(extra.get(0x08, b"")) == 4:
+        e = extra[0x08]
+        part = (0x10000 | e[0] << 8 | e[1], e[2], e[3])
+    if part and not 1 <= part[2] <= part[1]:
+        part = None
+    if kind == "data" or 0x04 in extra or 0x05 in extra:    # for a program, as MMS
+        text = None
+    elif kind == "ucs2":
+        text = data[header:]
+    else:
+        shift = PORTUGUESE if extra.get(0x24) == b"\x03" else None
+        text = gsm_text(septets(data, length, (header * 8 + 6) // 7), shift)
+    return dict(sender=sender, sent=timestamp(stamp), text=text, part=part, silent=protocol == 0x40)
+
+
+def join(pieces):
+    if all(isinstance(p, bytes) for p in pieces):
+        return b"".join(pieces).decode("utf-16-be", "replace")
+    return "".join(p.decode("utf-16-be", "replace") if isinstance(p, bytes) else p for p in pieces)
+
+
+def assemble(pieces, count, text):
+    """What has arrived of a long message, with a word in place of the rest."""
+    if None in pieces.values():
+        return text["data"]
+    out, run = [], []
+    for i in range(1, count + 2):
+        if i in pieces:
+            run.append(pieces[i])
+            continue
+        if run:
+            out.append(join(run))
+            run = []
+        if i <= count and out[-1:] != [text["part"]]:
+            out.append(text["part"])
+    return " ".join(out)
+
+
+def messages(lines, text):
+    """All messages, newest first, as (sender, time, text)."""
+    done, parts = [], {}
+    for line in lines:
+        try:
+            item = json.loads(line)
+            raw, received = bytes.fromhex(item["pdu"]), int(item["received"])
+        except (ValueError, KeyError, TypeError):
+            continue                        # a line cut by a power failure
+        try:
+            m = decode(raw)
+        except (ValueError, IndexError):
+            done.append((received, "?", received, text["bad"]))
+            continue
+        if m["silent"]:
+            continue
+        sent = m["sent"] or received
+        if m["part"]:
+            reference, count, number = m["part"]
+            key = (m["sender"], reference, count)
+            old = parts.get(key)
+            # A reference comes round again after 256 messages.
+            if old is None or number in old["pieces"]:
+                old = parts[key] = dict(pieces={}, count=count, at=len(done))
+                done.append(None)
+            old["pieces"][number] = m["text"]
+            body = assemble(old["pieces"], count, text)
+            done[old["at"]] = (received, m["sender"], sent, body)
+        else:
+            body = text["data"] if m["text"] is None else join([m["text"]])
+            done.append((received, m["sender"], sent, body))
+    return [m[1:] for m in sorted(done, key=lambda m: m[0], reverse=True)]
+
+
+def main():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gio, GLib, Gtk, Pango
+    text = TEXT.get((locale.getlocale()[0] or "en")[:2], TEXT["en"])
+    window = Gtk.Window(title=text["title"], icon_name="mail-unread", default_width=720,
+                        default_height=560, window_position=Gtk.WindowPosition.CENTER)
+    window.connect("destroy", Gtk.main_quit)
+    scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+    window.add(scroll)
+    shown = [None]
+
+    def label(value, **more):
+        return Gtk.Label(label=value, xalign=0, selectable=True, can_focus=False, **more)
+
+    def refresh():
+        try:
+            with open(FILE, encoding="ascii", errors="replace") as f:
+                found, empty = messages(f, text), text["none"]
+        except FileNotFoundError:
+            found, empty = [], text["none"]
+        except PermissionError:
+            found, empty = [], text["denied"]
+        if shown[0] == (found, empty):
+            return
+        shown[0] = found, empty
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin=24)
+        if not found:
+            box.add(label(empty))
+        for sender, when, body in found:
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            head = Gtk.Box(spacing=24)
+            name = label(sender)
+            name.set_attributes(Pango.AttrList.from_string("0 -1 weight bold"))
+            time = label(GLib.DateTime.new_from_unix_local(when).format("%x %H:%M"))
+            head.pack_start(name, True, True, 0)
+            head.pack_end(time, False, False, 0)
+            row.add(head)
+            row.add(label(body, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR))
+            box.add(row)
+            box.add(Gtk.Separator())
+        if scroll.get_child():
+            scroll.remove(scroll.get_child())
+        scroll.add(box)
+        scroll.show_all()
+
+    monitor = Gio.File.new_for_path(FILE).monitor_file(Gio.FileMonitorFlags.NONE, None)
+    monitor.connect("changed", lambda *_: refresh())
+    refresh()
+    window.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    locale.setlocale(locale.LC_ALL, "")
+    main()

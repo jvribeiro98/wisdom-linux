@@ -5,7 +5,7 @@ connect to the mobile internet when asked to.
 
 usage: wisdom-modemd --nv FILE [--seconds N]
                      [--connect APN [--user NAME --password WORD]
-                      [--netns NAME] [--roaming]] [--status FILE]
+                      [--netns NAME] [--roaming]] [--status FILE] [--sms DIR]
 
 Start the modem with wisdom-modem first. FILE is the same nv_data.bin, on a
 read-only mount. The modem reads and writes it through this program; what it
@@ -15,8 +15,10 @@ Without --connect it only asks. With it, NetworkManager sets wwan0 up with what
 the network gives, after any other connection in the order of preference, until
 the program ends and turns the radio off. With --netns, wwan0 is instead set up
 in that network namespace, made beforehand, so that only what runs there can use
-up data; the name servers go to /run/wisdom-modem.resolv. There are no calls and no messages. The IMEI, the
-number, the SIM, the cell and the address are never printed. See docs/MODEM.md.
+up data; the name servers go to /run/wisdom-modem.resolv. With --sms, text messages that arrive
+are kept in DIR, for wisdom-sms to show. Nothing is sent and there are no calls.
+The IMEI, the number, the SIM, the cell, the address and the messages are never
+printed. See docs/MODEM.md.
 """
 import argparse
 import ipaddress
@@ -40,6 +42,8 @@ LINK, RESOLV = "wwan0", "/run/wisdom-modem.resolv"
 ANSWER_TIME = 45           # seconds for the network to answer a dial
 RETRY = 15, 300            # seconds from a failure to the next dial: first, longest
 MTU_GIVEN = 0x2000         # flag of the IP configuration
+SMS_GSM = 2                # the network of a message; 1 is CDMA
+SMS_KEPT, SMS_NO_ROOM = 0, 0x8080     # what the network is told about a message
 CID = 1                    # wwan0 carries the first connection
 IPV4 = 2
 SIM = {0x00: "ready", 0x01: "locked, wants its PIN or PUK", 0x02: "internal error",
@@ -133,6 +137,34 @@ def addresses(d):
     return ip, [n for n in dns if not n.is_unspecified], mtu
 
 
+class Messages:
+    """The messages as they came, one line of JSON each; wisdom-sms reads them."""
+
+    def __init__(self, folder):
+        self.path = os.path.join(folder, "messages.jsonl")
+
+    def keep(self, pdu, now):
+        """Write a message to the disk; False if it is there already."""
+        pdu = pdu.hex()
+        with open(self.path, "a+b", buffering=0, opener=lambda p, f: os.open(p, f, 0o640)) as f:
+            f.seek(0)
+            old = f.read()
+            # The network sends one again when it missed our answer.
+            if f'"{pdu}"'.encode("ascii") in old:
+                return False
+            line = json.dumps({"received": int(now), "pdu": pdu}).encode("ascii") + b"\n"
+            if old and not old.endswith(b"\n"):
+                line = b"\n" + line
+            try:
+                if f.write(line) != len(line):
+                    raise OSError("the disk is full")
+                os.fsync(f.fileno())
+            except OSError:
+                f.truncate(len(old))
+                raise
+        return True
+
+
 class Managed:
     """The network side of the connection, given to NetworkManager.
 
@@ -214,6 +246,7 @@ class Modem:
         self.data = ""
         self.roaming, self.link, self.connected = False, None, False
         self.status, self.config = None, None
+        self.messages, self.sms_ready = None, False
         self.failures, self.dialled_at, self.retry_at = 0, 0, 0
 
     def connect(self, apn, user, password, roaming, link):
@@ -270,6 +303,19 @@ class Modem:
             self.want = None
             self.ask(0x0107, RADIO_OFF, EXEC)
 
+    def sms(self, body):
+        """Keep a message, and only then tell the network that it arrived."""
+        if len(body) < 8 or body[0] != SMS_GSM:
+            raise ValueError(f"unexpected text message, {len(body)} bytes")
+        result = SMS_KEPT
+        try:
+            new = self.messages.keep(body[6:], time.time())
+            self.show("text message kept" if new else "text message repeated")
+        except OSError as e:
+            result = SMS_NO_ROOM        # the network tries again later
+            self.show(f"text message not kept: {e.strerror or e}")
+        self.ask(0x0406, struct.pack("<BH2B", SMS_GSM, result, body[4], 0), EXEC)
+
     def report(self):
         """For the switch on the desktop; nothing here identifies the owner."""
         if not self.status:
@@ -316,9 +362,16 @@ class Modem:
                     self.failed()
                 self.report()
             return
+        if command == 0x0402 and self.messages:
+            self.sms(body)
+            return
         name, value = decode(command, body)
         if name == "sim" and body[0] in (0x00, 0x82, 0x83):
             self.attach()
+            if self.messages and (not self.sms_ready or body[0] == 0x83):
+                self.sms_ready = True
+                self.ask(0x0407, b"", SET)      # we take messages,
+                self.ask(0x040C, b"\x01", SET)  # and have room for them
         if command == 0x0107 and body[0] == 1 and self.want:
             self.ask(0x0107, RADIO_ON, EXEC)    # off since the last time
         if name in (DOMAIN[1], DOMAIN[3]):
@@ -397,6 +450,7 @@ def main():
     p.add_argument("--user", default="")
     p.add_argument("--password", default="")
     p.add_argument("--status", help="file for the state of the connection")
+    p.add_argument("--sms", metavar="DIR", help="keep the text messages that arrive there")
     p.add_argument("--netns", help="network namespace that holds wwan0")
     p.add_argument("--roaming", action="store_true", help="connect on a foreign network too")
     a = p.parse_args()
@@ -414,6 +468,7 @@ def main():
         flags = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC
         modem = Modem(os.open(IPC, flags), os.open(RFS, flags), nv, show)
         modem.status = a.status
+        modem.messages = Messages(a.sms) if a.sms else None
         if a.connect:
             modem.connect(field(a.connect, 100), field(a.user, 32), field(a.password, 32),
                           a.roaming, Link(a.netns) if a.netns else Managed())

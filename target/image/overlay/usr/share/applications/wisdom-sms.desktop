@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Messages
+Name[pt_BR]=Mensagens
+Name[es]=Mensajes
+Exec=/opt/wisdom/bin/wisdom-sms
+Icon=mail-unread
+Categories=Network;

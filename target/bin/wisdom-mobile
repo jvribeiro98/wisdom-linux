@@ -3,6 +3,7 @@
 # Connect to the mobile internet, until stopped: see wisdom-mobile.service.
 B=/opt/wisdom; L=$B/bin/wisdom-load; C=/etc/wisdom/mobile.conf; E=/run/wisdom/efs
 S=/sys/bus/platform/devices/12080000.modem
+M=/var/lib/wisdom/sms
 APN=; APN_USER=; APN_PASSWORD=; ROAMING=no
 [ -r $C ] && . $C
 [ -n "$APN" ] || { echo "no APN in $C, see docs/MODEM.md"; exit 1; }
@@ -15,7 +16,9 @@ online*) ;;
 offline*) $B/bin/wisdom-modem --nv $E/nv_data.bin >/dev/null || exit 1 ;;
 *) echo "the modem stopped, restart the tablet"; exit 1 ;;
 esac
-set -- --nv $E/nv_data.bin --status /run/wisdom/mobile.json --connect "$APN"
+# Who may switch the modem on may read its messages.
+mkdir -p ${M%/*} && install -d -g netdev -m 2750 $M || exit 1
+set -- --nv $E/nv_data.bin --status /run/wisdom/mobile.json --sms $M --connect "$APN"
 [ -z "$APN_USER" ] || set -- "$@" --user "$APN_USER" --password "$APN_PASSWORD"
 [ "$ROAMING" != yes ] || set -- "$@" --roaming
 exec $B/bin/wisdom-modemd "$@"

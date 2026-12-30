@@ -31,7 +31,8 @@ feito está em [PROGRESS.md](PROGRESS.md).
 ## Em desenvolvimento
 
 Modem (Shannon), em etapas: partida até `CP_START`, SIM e sinal, dados móveis,
-SMS e voz. As duas primeiras funcionam no aparelho. Ver
+SMS e voz. As três primeiras funcionam no aparelho, com um
+problema de energia aberto nos dados. Ver
 [MODEM.md](MODEM.md).
 
 ## Fora de escopo

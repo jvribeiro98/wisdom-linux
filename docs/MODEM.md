@@ -1,8 +1,9 @@
 # MODEM.md — SS310AP (Shannon)
 
-> **Estado atual:** o modem liga, lê o chip, registra na rede (voz e dados) e
-> informa operadora e sinal `[CONFIRMADO]` (2026-12-29). Ainda não há internet
-> móvel, SMS nem ligações.
+> **Estado atual:** o modem liga, lê o chip, registra na rede, informa operadora
+> e sinal e conecta à internet móvel `[CONFIRMADO]` (2026-12-29). Ainda não há SMS
+> nem ligações. Há um problema aberto com a energia, ver
+> [Problemas abertos](#problemas-abertos): não deixe ligado no uso diário.
 
 Marcação: `[CONFIRMADO]` aparece no log do kernel original deste modelo, no
 device tree original ou no teste no aparelho; `[INFERIDO]` vem só do fonte da Samsung; `[HIPÓTESE]`
@@ -15,7 +16,7 @@ ainda precisa do aparelho.
 | `modules/wisdom-modem/` | driver: verificação da assinatura pelo EL3, energia, mailbox, memória compartilhada |
 | `overlays/modem.dtso` | endereços, interrupções e GPIOs, iguais aos do device tree original |
 | `target/bin/wisdom-modem` | lê o firmware da partição `radio` e conduz a partida; faz o papel do `cbd` |
-| `target/bin/wisdom-modemd` | atende o modem ligado e mostra chip, rede e sinal; só faz perguntas |
+| `target/bin/wisdom-modemd` | atende o modem ligado e mostra chip, rede e sinal; com `--connect`, conecta à internet |
 | `tests/modem_layout.c` | compara os anéis de memória com os que o kernel original registrou |
 | `tests/test_modem_loader.py` | testa o carregador com uma imagem inventada e um driver simulado |
 | `tests/test_modemd.py` | testa o `wisdom-modemd` com mensagens do log original |
@@ -74,12 +75,52 @@ sequência, sequência respondida, grupo, índice e tipo. Tipos do lado do table
 
 No canal 245 o modem lê e grava o NV (`42 01` e `42 02` na `libsamsung-ipc`). Um
 pedido maior que um quadro continua nos seguintes. O pedido `0x11` é
-`DESCONHECIDO` e fica sem resposta. A gravação em pedaços foi testada só no PC.
+`DESCONHECIDO` e fica sem resposta. O modem gravou 139 KB em dois pedidos e
+aceitou as respostas. `[CONFIRMADO]`
 
 O `wisdom-modemd` aplica as gravações só numa cópia em memória, perdida no fim;
 a partição `efs` nunca muda. Ele não mostra IMEI, número, dados do chip nem a
 célula. Pare-o e o modem fica sem quem o atenda: chamadas e SMS que chegarem ao
 chip não aparecem em lugar nenhum.
+
+## Internet móvel
+
+`wwan0` leva os pacotes da primeira conexão. São pacotes IP sem cabeçalho nos
+anéis 7 e 8; a palavra de tamanho traz o canal (10) na metade alta.
+`[CONFIRMADO]`
+
+O `wisdom-modemd --connect APN` espera o registro de dados e manda `0d 14`
+(perfil de LTE), `0d 01` (APN) e `0d 04` (ativar). A rede responde com `0d 09`,
+que traz endereço e DNS. Ao terminar, ele desconecta. Fora da rede de origem só
+conecta com `--roaming`. Só há IPv4.
+
+Para que só um programa escolhido gaste os dados do chip, ponha a interface num
+espaço de rede próprio antes de conectar:
+
+```sh
+ip netns add modem
+ip link set wwan0 netns modem
+/opt/wisdom/bin/wisdom-modemd --nv /mnt/nv_data.bin --connect APN --netns modem &
+ip netns exec modem ping -c 4 1.1.1.1
+```
+
+Teste de 2026-12-29, em 3G e sem usuário nem senha: conectou 3 s após o pedido;
+ping de 47 a 73 ms sem perda; HTTP e HTTPS com resposta 200. Gastou cerca de
+14 KB. Velocidade, LTE e uso prolongado não foram medidos.
+
+## Problemas abertos
+
+- **O controle de energia parou uma vez.** Cerca de 8 s após o `INIT_END`, na hora
+  em que os dados começaram, um pedido ao ACPM não teve resposta (`Timeout! ch:2`).
+  O driver do ACPM então recusa os pedidos seguintes (erro -108), e CPU e GPU
+  ficam sem trocar de clock até o tablet reiniciar. `[CONFIRMADO]` Não ocorreu nas
+  13 inicializações anteriores do registro do sistema, 12 sem modem e uma com o
+  modem sem dados. A ligação com o modem é `[INFERIDO]` de um só caso; a causa é
+  `DESCONHECIDO`. Uma `[HIPÓTESE]`: o modem pede clocks de memória e de barramento
+  pela mailbox, e o driver ainda não os atende.
+- Com o freio térmico por clock também parado nesse estado, reinicie o tablet se
+  o erro aparecer.
+- O pedido de arquivo `0x11` não é respondido.
 
 ## Cuidados
 
@@ -144,8 +185,8 @@ python3 tests/test_modemd.py
 
 1. `CP_START` no aparelho: feito.
 2. Estado do SIM, registro na rede e sinal, pelo canal 235: feito.
-3. Dados móveis, pelos canais 10 e 11.
+3. Dados móveis: conecta; falta resolver o problema de energia.
 4. SMS e, por último, voz, que depende do áudio.
 
-As etapas 3 e 4 exigem mais do substituto da RIL da Samsung que o
-`wisdom-modemd` começa.
+A etapa 4 exige mais do substituto da RIL da Samsung que o `wisdom-modemd`
+começa.

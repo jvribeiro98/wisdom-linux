@@ -3,7 +3,8 @@
 > **Estado atual:** Wi-Fi 2,4 GHz e Bluetooth 5.0 funcionam com os módulos SCSC
 > do ztOS adaptados em `patches/wlbt/`, carregados por
 > `/opt/wisdom/bin/wisdom-wireless`. A seção 1.3 é histórica: o dongle USB deixou
-> de ser necessário. O modem e o GNSS continuam fora de escopo. Ver
+> de ser necessário. O modem está em desenvolvimento, ver [MODEM.md](MODEM.md); o
+> GNSS continua fora de escopo. Ver
 > [PROGRESS.md](PROGRESS.md) e [DRIVER-STATUS.md](DRIVER-STATUS.md).
 
 ## 1. Wi-Fi + Bluetooth: Samsung SCSC (`mx140`)
@@ -68,8 +69,10 @@ O teclado/mouse/controle Bluetooth: **dongle USB resolvia**, sem tocar no SCSC. 
 | IRQs | `cp_fail` 51, `cp_wdt` 249, `mcu_ipc` 87/88, `mif` mailbox |
 | Firmware | `radio` partition (45 MiB), não extraída |
 
-Mainline: **não existe** suporte a Shannon em 7885. Modem exige stack RIL proprietária.
-Fora de escopo; o importante é **reservar a memória** para não derrubar o CP.
+Mainline: **não existe** suporte a Shannon em 7885. O driver deste projeto,
+`modules/wisdom-modem/`, cobre só a partida do modem e ainda não rodou no
+aparelho. Sinal, dados, SMS e voz exigem também um substituto para a RIL
+proprietária. Ver [MODEM.md](MODEM.md).
 
 ## 3. GNSS
 

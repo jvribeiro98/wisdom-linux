@@ -28,10 +28,15 @@ feito está em [PROGRESS.md](PROGRESS.md).
 7. **Tabelas ASV dos outros grupos**, para o DVFS deixar de ser exclusivo desta
    unidade.
 
+## Em desenvolvimento
+
+Modem (Shannon), em etapas: partida até `CP_START`, SIM e sinal, dados móveis,
+SMS e voz. A primeira está escrita e falta testar no aparelho. Ver
+[MODEM.md](MODEM.md).
+
 ## Fora de escopo
 
-Modem (Shannon) e GNSS. A memória é reservada para não derrubar o processador de
-modem, mas não há driver nem stack.
+GNSS. A memória é reservada, mas não há driver nem stack.
 
 ## Rootfs
 

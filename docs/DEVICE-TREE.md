@@ -182,7 +182,7 @@ decon_board_hx8279d {
 - **Watchdog (`10060000`, SPI 233):** existe no DT stock e não no `.dtsi`; não é
   usado. `[CONFIRMADO]` O S-Boot não o deixa armado.
 - **Modem:** as regiões são reservadas, mas o processador de modem não é
-  iniciado.
+  iniciado no boot; ver [MODEM.md](MODEM.md).
 
 ### S2MU004: por que um patch
 

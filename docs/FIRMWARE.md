@@ -67,7 +67,8 @@ scripts `wisdom-sound` e `wisdom-wireless` apontam
 `/sys/module/firmware_class/parameters/path` para lá.
 
 `mx140_t_wlan*.hcf` são variantes regionais; o port usa `mx140_wlan.hcf` e
-`mx140_bt.hcf`. O firmware do modem não é necessário e não deve ser copiado.
+`mx140_bt.hcf`. O firmware do modem não deve ser copiado: o
+`wisdom-modem` o lê da partição `radio` do próprio tablet.
 
 ## 5. Licença e redistribuição
 

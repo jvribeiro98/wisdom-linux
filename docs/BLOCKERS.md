@@ -18,7 +18,7 @@ estado do que funciona está em [PROGRESS.md](PROGRESS.md).
 | IOMMU (SYSMMU v7) | sem driver mainline para display, MFC, ISP e ABOX |
 | Decodificação de vídeo | o MFC não é utilizável; vídeo em software |
 | Proximidade SX9330 | sem driver |
-| Modem | chip, sinal e dados funcionam; faltam SMS e voz ([MODEM.md](MODEM.md)) |
+| Modem | chip, sinal e dados funcionam; SMS só recebido e só confirmado em 2G; falta voz ([MODEM.md](MODEM.md)) |
 | GNSS | fora de escopo; memória reservada |
 
 ## Lacunas de dados

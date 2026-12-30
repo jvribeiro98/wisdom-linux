@@ -58,7 +58,8 @@ The evidence for each line is in [docs/DRIVER-STATUS.md](docs/DRIVER-STATUS.md).
   bootloader configured it; do not leave the tablet charging unattended.
 - **Firefox corners.** WebRender on the Mali-G71 leaves a checkered pattern in
   the screen corners. Turning WebRender off avoids it.
-- **SMS and calls.** The modem is used only for mobile internet, over IPv4.
+- **SMS and calls.** Receiving SMS is confirmed on 2G only; there is no sending
+  and no calls. Mobile internet is IPv4 only.
 - Camera ISP, proximity sensor and GNSS.
 - Touch validation on a tablet with an intact panel.
 

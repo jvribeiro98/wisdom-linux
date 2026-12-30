@@ -58,7 +58,8 @@ A evidência de cada linha está em [docs/DRIVER-STATUS.md](docs/DRIVER-STATUS.m
   bootloader deixou; não deixe o tablet carregando sem supervisão.
 - **Cantos do Firefox.** O WebRender na Mali-G71 deixa um quadriculado nos cantos
   da tela. Desligar o WebRender evita o defeito.
-- **SMS e ligações.** O modem só é usado para a internet do chip, em IPv4.
+- **SMS e ligações.** Receber SMS está confirmado só em 2G; não há envio nem
+  ligações. A internet do chip é só IPv4.
 - ISP das câmeras, sensor de proximidade e GNSS.
 - Validação do touch num tablet com o painel inteiro.
 

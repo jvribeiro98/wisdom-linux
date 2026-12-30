@@ -10,11 +10,14 @@ All notable changes to this repository. Dates are ISO 8601.
   restarting it without unmounting. A new boot image is needed.
 - Add a driver, an overlay, a loader and a small service for the SS310AP modem.
   On the development tablet it reads the SIM, registers on the network,
-  reports the signal and connects to the mobile internet; no SMS or calls yet.
+  reports the signal and connects to the mobile internet; no calls yet.
   A switch on the desktop turns it on and off, and it reconnects by itself when
   the signal comes back, in 3G or 4G. The loader first gives the power
   management firmware the plugin that the modem calls; without it that firmware
   crashed, which froze the CPU and GPU clocks until a reboot. See [docs/MODEM.md](docs/MODEM.md).
+- Receive text messages and show them in a window. Each one is on the disk before
+  the network is told that it arrived. Confirmed on 2G only: sending, done just
+  for the test, failed on 3G, and receiving there is untested.
 
 ## 2026-12-13 — first public snapshot
 

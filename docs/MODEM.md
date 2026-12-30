@@ -1,8 +1,9 @@
 # MODEM.md — SS310AP (Shannon)
 
 > **Estado atual:** o modem liga, lê o chip, registra na rede, informa operadora
-> e sinal e conecta à internet móvel `[CONFIRMADO]` (2026-12-29). Ainda não há SMS
-> nem ligações.
+> e sinal e conecta à internet móvel `[CONFIRMADO]` (2026-12-29). Recebe SMS
+> em 2G `[CONFIRMADO]` (2026-12-30); em 3G ainda não se sabe. Não envia SMS nem faz
+> ligações.
 
 Marcação: `[CONFIRMADO]` aparece no log do kernel original deste modelo, no
 device tree original ou no teste no aparelho; `[INFERIDO]` vem só do fonte da Samsung; `[HIPÓTESE]`
@@ -18,9 +19,11 @@ ainda precisa do aparelho.
 | `target/bin/wisdom-modemd` | atende o modem ligado e mostra chip, rede e sinal; com `--connect`, conecta à internet |
 | `target/bin/wisdom-mobile`, `target/systemd/wisdom-mobile.service` | ligam tudo na ordem certa e conectam |
 | `target/bin/wisdom-mobile-switch` | janela com o botão de ligar e desligar |
+| `target/bin/wisdom-sms` | janela com as mensagens recebidas |
 | `tests/modem_layout.c` | compara os anéis de memória com os que o kernel original registrou |
 | `tests/test_modem_loader.py` | testa o carregador com uma imagem inventada e um driver simulado |
 | `tests/test_modemd.py` | testa o `wisdom-modemd` com mensagens do log original, e os textos da janela |
+| `tests/test_sms.py` | testa o recebimento e a leitura de SMS com mensagens inventadas |
 
 Nada disso inicia sozinho no boot.
 
@@ -72,6 +75,9 @@ sequência, sequência respondida, grupo, índice e tipo. Tipos do lado do table
 | `08 05` | registro: tecnologia, domínio (2 voz, 3 dados), estado |
 | `08 03` | operadora, em ASCII a partir do 4º byte |
 | `07 06` | sinal: dBm sem o sinal negativo, nível de 0 a 31 `[INFERIDO]` |
+| `04 02` | SMS recebido: rede (2 = GSM), tipo, posição no chip, número, tamanho e o PDU com o endereço da central |
+| `04 06` | resposta ao SMS: rede, resultado (0 = guardado, `80 80` = sem espaço), número e um zero; executar |
+| `04 07`, `04 0c` | ajustar: o tablet aceita mensagens; há espaço (1) |
 | `80 01` | confirmação; código `0x8000` é aceito |
 
 No canal 245 o modem lê e grava o NV (`42 01` e `42 02` na `libsamsung-ipc`). Um
@@ -81,8 +87,41 @@ aceitou as respostas. `[CONFIRMADO]`
 
 O `wisdom-modemd` aplica as gravações só numa cópia em memória, perdida no fim;
 a partição `efs` nunca muda. Ele não mostra IMEI, número, dados do chip nem a
-célula. Pare-o e o modem fica sem quem o atenda: chamadas e SMS que chegarem ao
-chip não aparecem em lugar nenhum.
+célula. Pare-o e o modem fica sem quem o atenda: chamadas que chegarem ao chip não
+aparecem em lugar nenhum, e os SMS esperam na operadora, que os descarta depois
+de um tempo.
+
+## SMS
+
+O formato de `04 02` e `04 06` vem da `libsamsung-ipc` e foi conferido no
+`libsec-ril.so` deste modelo. `[CONFIRMADO]`
+
+Com `--sms PASTA`, o `wisdom-modemd` grava cada mensagem no disco e só depois
+responde à rede, porque a operadora apaga a mensagem confirmada. Se a gravação
+falhar, ele responde que não há espaço e a operadora pode tentar de novo. Mensagem repetida
+é confirmada sem ser gravada outra vez. O `04 07` do modem responde ao do tablet:
+quem responder a cada um cria um laço sem fim.
+
+As mensagens ficam em `/var/lib/wisdom/sms/messages.jsonl`, como vieram, legíveis
+pelo root e pelo grupo `netdev`. Não há como apagá-las pela janela. O log só diz
+que chegou uma mensagem, sem número nem texto. O aplicativo **Mensagens**
+(`wisdom-sms`) mostra remetente, hora e texto, junta as partes das longas e
+acompanha o que chega. Fotos (MMS) não funcionam. As mensagens só chegam com a
+**Internet do chip** ligada, que é quem mantém o modem atendido.
+
+Teste no aparelho em 2026-12-30, sem internet móvel e com um envio feito só para
+o teste, a um serviço gratuito da operadora:
+
+| Rede | Envio | Recebimento |
+|---|---|---|
+| 2G | aceito em 4 s | resposta em duas partes, guardada e lida inteira |
+| 3G | falhou duas vezes: `80 2a` após 22 s e `80 2f` após 11 s | não testado |
+| 4G | o modem não registrou em 30 s só com LTE | não testado |
+
+Pela 3GPP TS 24.011 esses códigos são as causas 42 (congestionamento) e 47
+(recurso indisponível). Por que o 3G falha: `DESCONHECIDO`. No modo normal o
+tablet fica em 3G ou 4G, então o recebimento no dia a dia ainda não está
+confirmado.
 
 ## Internet móvel
 
@@ -237,6 +276,7 @@ meio, com sinal entre −87 e −94 dBm.
 cc -o /tmp/t tests/modem_layout.c && /tmp/t
 python3 tests/test_modem_loader.py
 python3 tests/test_modemd.py
+python3 tests/test_sms.py
 ```
 
 ## Próximas etapas
@@ -244,7 +284,8 @@ python3 tests/test_modemd.py
 1. `CP_START` no aparelho: feito.
 2. Estado do SIM, registro na rede e sinal, pelo canal 235: feito.
 3. Dados móveis: conecta em 3G e 4G e reconecta sozinho.
-4. SMS e, por último, voz, que depende do áudio.
+4. SMS: recebe em 2G; falta confirmar em 3G e 4G, e enviar.
+5. Voz, que depende do áudio.
 
-A etapa 4 exige mais do substituto da RIL da Samsung que o `wisdom-modemd`
+A etapa 5 exige mais do substituto da RIL da Samsung que o `wisdom-modemd`
 começa.

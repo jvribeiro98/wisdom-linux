@@ -1,11 +1,11 @@
 # MODEM.md — SS310AP (Shannon)
 
-> **Estado atual:** escrito e conferido só no PC. **Nunca rodou no tablet.** Não
-> há sinal, dados, SMS nem voz. O objetivo desta etapa é o modem ligar e
-> responder `CP_START`.
+> **Estado atual:** o modem liga e responde `CP_START` no aparelho
+> `[CONFIRMADO]` (2026-12-29, um teste, pelo console do initramfs). Ainda não há
+> sinal, dados, SMS nem voz.
 
-Marcação: `[CONFIRMADO]` aparece no log do kernel original deste modelo ou no
-device tree original; `[INFERIDO]` vem só do fonte da Samsung; `[HIPÓTESE]`
+Marcação: `[CONFIRMADO]` aparece no log do kernel original deste modelo, no
+device tree original ou no teste no aparelho; `[INFERIDO]` vem só do fonte da Samsung; `[HIPÓTESE]`
 ainda precisa do aparelho.
 
 ## Peças
@@ -41,8 +41,7 @@ Os tamanhos são lidos do índice (`TOC`) no começo da partição `radio`.
 3. O driver zera a mailbox, liga o modem (`CP_PWRON`, `CP_START`) e espera
    `0x0504` do PMU chegar a 5. `[CONFIRMADO]`
 4. Conversa com o carregador interno do modem: `0x900D` → `0xA00D`,
-   `0x9F00` → `0xAF00`. `[CONFIRMADO]` O quadro ter exatamente uma palavra de
-   32 bits de conteúdo é `[HIPÓTESE]`.
+   `0x9F00` → `0xAF00`, uma palavra de 32 bits por quadro. `[CONFIRMADO]`
 5. O modem manda `INIT_START`; o driver descreve os 9 canais e responde
    `PIF_INIT_DONE`. `[CONFIRMADO]`
 6. O modem manda `CP_START`. `[CONFIRMADO]`
@@ -85,6 +84,20 @@ cat /sys/bus/platform/devices/12080000.modem/state
 
 O esperado é `online`, e `CP_START, the modem runs` no `dmesg`.
 
+Resultado do teste de 2026-12-29, com o Debian montado em `ro,noload` só para
+ter o Python e toda a eMMC em somente leitura:
+
+```
+CP_CTRL 1: 0x000046a8 -> 0x000046aa (0)
+CP_CTRL 0: 0x00000000 -> 0x00000008 (0)
+board revision 5, loader status 0x2
+INIT_START, answered PIF_INIT_DONE
+CP_START, the modem runs
+```
+
+Da partida ao `CP_START` passaram cerca de 1,1 s. O módulo desse teste foi
+compilado com o clang 19 do Android NDK, não com o compilador do projeto.
+
 ## Testes no PC
 
 ```sh
@@ -94,7 +107,7 @@ python3 tests/test_modem_loader.py
 
 ## Próximas etapas
 
-1. `CP_START` no aparelho.
+1. `CP_START` no aparelho: feito.
 2. Estado do SIM, registro na rede e sinal, pelos canais 235 e 236.
 3. Dados móveis, pelos canais 10 e 11.
 4. SMS e, por último, voz, que depende do áudio.

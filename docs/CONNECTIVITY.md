@@ -70,7 +70,7 @@ O teclado/mouse/controle Bluetooth: **dongle USB resolvia**, sem tocar no SCSC. 
 | Firmware | `radio` partition (45 MiB), não extraída |
 
 Mainline: **não existe** suporte a Shannon em 7885. O driver deste projeto,
-`modules/wisdom-modem/`, cobre só a partida do modem e ainda não rodou no
+`modules/wisdom-modem/`, cobre só a partida do modem, que funciona no
 aparelho. Sinal, dados, SMS e voz exigem também um substituto para a RIL
 proprietária. Ver [MODEM.md](MODEM.md).
 

@@ -37,6 +37,9 @@ EXEC, GET, SET = 1, 2, 3
 RADIO_OFF, RADIO_ON = b"\x01\x00", b"\x02\x02"
 PROFILE = "wisdom-mobile"
 LINK, RESOLV = "wwan0", "/run/wisdom-modem.resolv"
+ANSWER_TIME = 45           # seconds for the network to answer a dial
+RETRY = 15, 300            # seconds from a failure to the next dial: first, longest
+MTU_GIVEN = 0x2000         # flag of the IP configuration
 CID = 1                    # wwan0 carries the first connection
 IPV4 = 2
 SIM = {0x00: "ready", 0x01: "locked, wants its PIN or PUK", 0x02: "internal error",
@@ -44,7 +47,7 @@ SIM = {0x00: "ready", 0x01: "locked, wants its PIN or PUK", 0x02: "internal erro
        0x83: "ready, phone book loaded"}
 REGISTRATION = {1: "not registered", 2: "registered, home network", 3: "searching",
                 4: "emergency calls only", 5: "unknown", 6: "registered, roaming"}
-DOMAIN = {2: "voice", 3: "data"}
+DOMAIN = {1: "voice and data", 2: "voice", 3: "data"}     # LTE has both in one
 POWER = {1: "radio off", 2: "radio on"}
 # Group and index, then the data: SIM, power, registration of data and voice,
 # serving network, domains and network mode. The stock radio interface layer asks for these too.
@@ -118,15 +121,16 @@ def activate_context(enable, user=b"", password=b""):
 
 
 def addresses(d):
-    """The address and the name servers of an IP configuration."""
+    """The address, the name servers and the MTU of an IP configuration."""
     if len(d) < 15 or d[0] != CID:
         raise ValueError(f"unexpected IP configuration, {len(d)} bytes")
-    if d[2]:
-        raise ValueError(f"the network refused the connection, cause {d[2]}")
     ip, *dns = (ipaddress.IPv4Address(d[i:i + 4]) for i in (3, 7, 11))
     if ip.is_unspecified or ip.is_loopback or ip.is_multicast:
         raise ValueError("no usable address")
-    return ip, [n for n in dns if not n.is_unspecified]
+    mtu = 1500
+    if struct.unpack_from("<H", d, 1)[0] & MTU_GIVEN and len(d) >= 154:
+        mtu = min(mtu, max(576, struct.unpack_from("<H", d, 152)[0]))
+    return ip, [n for n in dns if not n.is_unspecified], mtu
 
 
 class Managed:
@@ -140,8 +144,9 @@ class Managed:
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=None if check else subprocess.DEVNULL)
 
-    def up(self, address, dns):
+    def up(self, address, dns, mtu):
         self.down()
+        subprocess.run(["ip", "link", "set", LINK, "mtu", str(mtu)], check=True)
         self.nmcli("add", "save", "no", "type", "generic", "con-name", PROFILE,
                    "ifname", LINK, "autoconnect", "no", "connection.metered", "yes",
                    "ipv4.method", "manual", "ipv4.addresses", f"{address}/32",
@@ -163,9 +168,10 @@ class Link:
     def ip(self, *args, check=True):
         subprocess.run(["ip", "-n", self.netns, *args], check=check, stdin=subprocess.DEVNULL)
 
-    def up(self, address, dns):
-        self.ip("address", "replace", f"{address}/32", "dev", LINK)
-        self.ip("link", "set", LINK, "up")
+    def up(self, address, dns, mtu):
+        self.ip("address", "flush", "dev", LINK)
+        self.ip("address", "add", f"{address}/32", "dev", LINK)
+        self.ip("link", "set", LINK, "mtu", str(mtu), "up")
         self.ip("route", "replace", "default", "dev", LINK, "metric", "2000")
         with open(RESOLV, "w", encoding="ascii") as f:
             f.writelines(f"nameserver {n}\n" for n in dns)
@@ -205,8 +211,10 @@ class Modem:
         self.parts, self.files, self.file = {}, {}, b""
         self.sequence, self.state = 0, {}
         self.want, self.attached, self.dialled, self.registered = None, False, False, 0
+        self.data = ""
         self.roaming, self.link, self.connected = False, None, False
-        self.status = None
+        self.status, self.config = None, None
+        self.failures, self.dialled_at, self.retry_at = 0, 0, 0
 
     def connect(self, apn, user, password, roaming, link):
         self.want, self.roaming, self.link = (apn, user, password), roaming, link
@@ -218,11 +226,19 @@ class Modem:
             self.ask(0x0D14, attach_profile(*self.want), SET)
 
     def dial(self):
-        """Connect once the network has let us in for data."""
-        status = self.registered
-        if self.want is None or self.dialled or status not in (2, 6):
+        """Connect once the network has let us in for data.
+
+        This is called each time that the modem tells the registration, which
+        run() asks for, so it is also what tries again.
+        """
+        status, now = self.registered, time.monotonic()
+        if self.dialled and not self.connected and now > self.dialled_at + ANSWER_TIME:
+            self.show("no answer to the connection")
+            self.ask(0x0D04, activate_context(0), SET)
+            self.failed()
+        if self.want is None or self.dialled or status not in (2, 6) or now < self.retry_at:
             return
-        self.dialled = True
+        self.dialled, self.dialled_at = True, now
         if status == 6 and not self.roaming:
             raise ValueError("abroad or on a foreign network, not connecting without --roaming")
         apn, user, password = self.want
@@ -231,10 +247,17 @@ class Modem:
         self.ask(0x0D01, define_context(apn), SET)
         self.ask(0x0D04, activate_context(1, user, password), SET)
 
+    def failed(self):
+        first, longest = RETRY
+        self.dialled = False
+        self.retry_at = time.monotonic() + min(first << min(self.failures, 8), longest)
+        self.failures += 1
+
     def lost(self):
         """The network ended it: dial again at the next word that it has us."""
         self.link.down()
         self.connected = self.dialled = False
+        self.config = None
         self.show("connection lost")
 
     def hang_up(self):
@@ -253,7 +276,7 @@ class Modem:
             return
         with open(self.status + ".new", "w", encoding="ascii") as f:
             json.dump({"connected": self.connected, "sim": self.state.get("sim", ""),
-                       "data": self.state.get("data", ""), "bars": self.state.get("bars", "")}, f)
+                       "data": self.data, "bars": self.state.get("bars", "")}, f)
         os.chmod(self.status + ".new", 0o644)
         os.replace(self.status + ".new", self.status)
 
@@ -276,15 +299,21 @@ class Modem:
                 self.show(f"{body[0] << 8 | body[1]:#06x} refused, code {code:#06x}")
             return
         if command == 0x0D09 and self.dialled:
-            self.link.up(*addresses(body))
-            self.connected = True
+            config = addresses(body)
+            if self.connected and config == self.config:
+                return
+            self.link.up(*config)
+            self.connected, self.config, self.failures = True, config, 0
             self.show("connected")
             self.report()
             return
         if command == 0x0D10 and len(body) >= 3:
             self.show(f"connection {body[0]}: status {body[1]}, cause {body[2]}")
-            if self.connected and body[0] == CID and body[1] in (0, 3):
-                self.lost()
+            if body[0] == CID and body[1] in (0, 3):
+                if self.connected:
+                    self.lost()
+                elif self.dialled:
+                    self.failed()
                 self.report()
             return
         name, value = decode(command, body)
@@ -292,8 +321,8 @@ class Modem:
             self.attach()
         if command == 0x0107 and body[0] == 1 and self.want:
             self.ask(0x0107, RADIO_ON, EXEC)    # off since the last time
-        if name == "data":
-            self.registered = body[2]
+        if name in (DOMAIN[1], DOMAIN[3]):
+            self.registered, self.data = body[2], value
             self.dial()
         if name is None:
             self.show(f"message {command:#06x} type {kind}, {len(body)} bytes")

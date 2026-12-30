@@ -76,7 +76,7 @@ class Modemd(unittest.TestCase):
         calls = []
 
         class Link:
-            def up(self, ip, dns):
+            def up(self, ip, dns, mtu):
                 calls.append(("up", str(ip), [str(n) for n in dns]))
 
             def down(self):
@@ -116,6 +116,36 @@ class Modemd(unittest.TestCase):
         self.modem.on_ipc(md.frame(235, hexa("0a000100080503 040302")))
         self.assertEqual([d[8:10] for _, d in self.sent], [b"\x0d\x01", b"\x0d\x04"])
 
+    def test_mtu(self):
+        # flags 0x2001: an address and an MTU; once taken for a refusal
+        d = bytes([1, 1, 0x20, 192, 0, 2, 7]) + bytes(145)
+        self.assertEqual(md.addresses(d + struct.pack("<H", 1430))[2], 1430)
+        self.assertEqual(md.addresses(d + struct.pack("<H", 9000))[2], 1500)
+        self.assertEqual(md.addresses(d + struct.pack("<H", 0))[2], 576)
+        self.assertEqual(md.addresses(d)[2], 1500)
+        self.assertEqual(md.addresses(b"\1\1\0" + d[3:] + struct.pack("<H", 1430))[2], 1500)
+
+    def test_dials_in_lte_and_again(self):
+        self.modem.connect(b"example", b"", b"", False, mock.Mock())
+
+        def dials(now, message):
+            self.sent.clear()
+            with mock.patch.object(md.time, "monotonic", lambda: now):
+                self.modem.on_ipc(md.frame(235, hexa(message)))
+            return sum(d[8:10] == b"\x0d\x01" for _, d in self.sent)
+
+        lte, ended = "0a000100080503 210102", "0b0001000d1003 01030000"
+        self.assertEqual(dials(1000, lte), 1)
+        self.assertEqual(dials(1010, lte), 0)       # still waits for the answer
+        self.assertEqual(dials(1011, ended), 0)     # refused
+        self.assertEqual(dials(1020, lte), 0)
+        self.assertEqual(dials(1027, lte), 1)       # 15 s later
+        self.assertEqual(dials(1028, ended), 0)
+        self.assertEqual(dials(1050, lte), 0)
+        self.assertEqual(dials(1059, lte), 1)       # then 30 s
+        self.assertEqual(dials(1110, lte), 0)       # no answer: 60 s more
+        self.assertEqual(dials(1171, lte), 1)
+
     def test_radio_comes_back(self):
         off = hexa("f8eb0c0008002d00010703 01")
         self.modem.on_ipc(off)
@@ -146,7 +176,7 @@ class Modemd(unittest.TestCase):
         with self.assertRaises(ValueError):                 # roaming costs money
             self.modem.dial()
         self.assertEqual(self.sent, [])
-        for bad in (b"", bytes(27), bytes([1, 0, 5]) + bytes(24), bytes([1]) + bytes(26)):
+        for bad in (b"", bytes(27), bytes([1]) + bytes(26)):
             with self.assertRaises(ValueError):
                 md.addresses(bad)
 

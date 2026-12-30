@@ -38,6 +38,7 @@ Escrevi isto para o meu tablet e publiquei caso ajude alguém com o mesmo modelo
 | Botões | funcionam |
 | Caneta | posição, pressão e aproximação; só parte do meu painel responde |
 | Wi-Fi 2,4 GHz e Bluetooth 5.0 | funcionam |
+| Internet do chip | 3G e 4G, com um botão no desktop; ver [docs/MODEM.md](docs/MODEM.md) |
 | Alto-falante, microfone e vibração | funcionam; o alto-falante em potência reduzida |
 | Câmeras | só quadros RAW, sem ISP |
 | Acelerômetro e sensor de luz | funcionam; a leitura de luz não foi confirmada |
@@ -57,7 +58,8 @@ A evidência de cada linha está em [docs/DRIVER-STATUS.md](docs/DRIVER-STATUS.m
   bootloader deixou; não deixe o tablet carregando sem supervisão.
 - **Cantos do Firefox.** O WebRender na Mali-G71 deixa um quadriculado nos cantos
   da tela. Desligar o WebRender evita o defeito.
-- ISP das câmeras, sensor de proximidade, modem e GNSS.
+- **SMS e ligações.** O modem só é usado para a internet do chip, em IPv4.
+- ISP das câmeras, sensor de proximidade e GNSS.
 - Validação do touch num tablet com o painel inteiro.
 
 ## Instalar
@@ -80,7 +82,7 @@ USB a 115200. Digite `shell` para ter um prompt.
 
 ## Firmware
 
-O firmware de Wi-Fi, Bluetooth e áudio é da Samsung e não está neste repositório.
+O firmware de Wi-Fi, Bluetooth, áudio e modem é da Samsung e não está neste repositório.
 Você extrai do seu próprio tablet; o driver procura em `/opt/wisdom/firmware`.
 A lista de arquivos e os comandos de extração estão em
 [docs/FIRMWARE.md](docs/FIRMWARE.md).

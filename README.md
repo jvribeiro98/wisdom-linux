@@ -38,6 +38,7 @@ the same model.
 | Buttons | work |
 | S Pen | position, pressure and hover work; only part of my panel responds |
 | Wi-Fi 2.4 GHz and Bluetooth 5.0 | work |
+| Mobile internet (SIM) | 3G and 4G, with a switch on the desktop; see [docs/MODEM.md](docs/MODEM.md) |
 | Speaker, microphone, vibration | work; the speaker runs at reduced power |
 | Cameras | raw frames only, no ISP |
 | Accelerometer, light sensor | work; light readings are not confirmed |
@@ -57,7 +58,8 @@ The evidence for each line is in [docs/DRIVER-STATUS.md](docs/DRIVER-STATUS.md).
   bootloader configured it; do not leave the tablet charging unattended.
 - **Firefox corners.** WebRender on the Mali-G71 leaves a checkered pattern in
   the screen corners. Turning WebRender off avoids it.
-- Camera ISP, proximity sensor, modem and GNSS.
+- **SMS and calls.** The modem is used only for mobile internet, over IPv4.
+- Camera ISP, proximity sensor and GNSS.
 - Touch validation on a tablet with an intact panel.
 
 ## Install
@@ -80,7 +82,7 @@ serial port at 115200. Type `shell` to get a prompt.
 
 ## Firmware
 
-The Wi-Fi, Bluetooth and audio firmware belongs to Samsung and is not in this
+The Wi-Fi, Bluetooth, audio and modem firmware belongs to Samsung and is not in this
 repository. You extract it from your own tablet; the driver looks for it in
 `/opt/wisdom/firmware`. The list of files and the extraction commands are in
 [docs/FIRMWARE.md](docs/FIRMWARE.md).

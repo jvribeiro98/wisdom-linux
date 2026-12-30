@@ -1,20 +1,28 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-2.0-only
-"""Answer the running modem and show the state of the SIM and the network.
+"""Answer the running modem, show the state of the SIM and the network, and
+connect to the mobile internet when asked to.
 
 usage: wisdom-modemd --nv FILE [--seconds N]
+                     [--connect APN [--user NAME --password WORD]
+                      [--netns NAME] [--roaming]]
 
 Start the modem with wisdom-modem first. FILE is the same nv_data.bin, on a
 read-only mount. The modem reads and writes it through this program; what it
 writes stays in memory and is lost at the end, nothing reaches the partition.
 
-It only asks: no calls, no messages, no settings. The IMEI, the number, the SIM
-and the cell are never printed. See docs/MODEM.md.
+Without --connect it only asks. With it, wwan0 gets the address that the network
+gives and a default route, until the program ends; inside a network namespace,
+made beforehand, only what runs there can use up data. The name servers go to
+/run/wisdom-modem.resolv. There are no calls and no messages. The IMEI, the
+number, the SIM, the cell and the address are never printed. See docs/MODEM.md.
 """
 import argparse
+import ipaddress
 import os
 import select
 import struct
+import subprocess
 import sys
 import time
 
@@ -22,7 +30,10 @@ IPC, RFS = "/dev/wisdom-modem-ipc0", "/dev/wisdom-modem-rfs0"
 CH_IPC, CH_RFS = 235, 245
 START, FLAGS, PADDING, EXT_LEN, MULTI = 0xF8, 0x07, 0x04, 0x02, 0x03
 MAX_FRAME = 2048
-GET = 2
+GET, SET = 2, 3
+LINK, RESOLV = "wwan0", "/run/wisdom-modem.resolv"
+CID = 1                    # wwan0 carries the first connection
+IPV4 = 2
 SIM = {0x00: "ready", 0x01: "locked, wants its PIN or PUK", 0x02: "internal error",
        0x80: "no card", 0x81: "card error", 0x82: "ready, initialised",
        0x83: "ready, phone book loaded"}
@@ -85,6 +96,56 @@ def rfs_answer(data, nv):
             what + ("" if ok else ", refused"))
 
 
+def attach_profile(apn, user, password):
+    """What the modem sends when it attaches to LTE."""
+    return struct.pack("<3B101s23s32s32s3B", 1, CID, IPV4, apn, b"", user, password,
+                       bool(user), IPV4, 0)
+
+
+def define_context(apn):
+    return struct.pack("<3B124s", 1, CID, IPV4, apn)
+
+
+def activate_context(enable, user=b"", password=b""):
+    login = bool(enable and user)
+    return struct.pack("<2B4s32s32s32sB", enable, CID, bytes([0, 0, 0x13 * login, 0]),
+                       user, password, b"", login)
+
+
+def addresses(d):
+    """The address and the name servers of an IP configuration."""
+    if len(d) < 15 or d[0] != CID:
+        raise ValueError(f"unexpected IP configuration, {len(d)} bytes")
+    if d[2]:
+        raise ValueError(f"the network refused the connection, cause {d[2]}")
+    ip, *dns = (ipaddress.IPv4Address(d[i:i + 4]) for i in (3, 7, 11))
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast:
+        raise ValueError("no usable address")
+    return ip, [n for n in dns if not n.is_unspecified]
+
+
+class Link:
+    """The network side of the connection."""
+
+    def __init__(self, netns):
+        self.netns = netns
+
+    def ip(self, *args, check=True):
+        where = ["-n", self.netns] if self.netns else []
+        subprocess.run(["ip", *where, *args], check=check, stdin=subprocess.DEVNULL)
+
+    def up(self, address, dns):
+        self.ip("address", "replace", f"{address}/32", "dev", LINK)
+        self.ip("link", "set", LINK, "up")
+        self.ip("route", "replace", "default", "dev", LINK, "metric", "2000")
+        with open(RESOLV, "w", encoding="ascii") as f:
+            f.writelines(f"nameserver {n}\n" for n in dns)
+
+    def down(self):
+        self.ip("link", "set", LINK, "down", check=False)
+        self.ip("address", "flush", "dev", LINK, check=False)
+
+
 def decode(command, d):
     """What a message says, without anything that identifies the owner."""
     try:
@@ -112,11 +173,36 @@ class Modem:
         self.ipc, self.rfs, self.nv, self.show = ipc, rfs, nv, show
         self.parts, self.files, self.file = {}, {}, b""
         self.sequence, self.state = 0, {}
+        self.want, self.dialled, self.registered = None, False, 0
+        self.roaming, self.link = False, None
 
-    def ask(self, command, data=b""):
+    def connect(self, apn, user, password, roaming, link):
+        self.want, self.roaming, self.link = (apn, user, password), roaming, link
+
+    def dial(self):
+        """Connect once the network has let us in for data."""
+        status = self.registered
+        if self.want is None or self.dialled or status not in (2, 6):
+            return
+        self.dialled = True
+        if status == 6 and not self.roaming:
+            raise ValueError("abroad or on a foreign network, not connecting without --roaming")
+        apn, user, password = self.want
+        self.show("connecting")
+        self.ask(0x0D14, attach_profile(apn, user, password), SET)
+        self.ask(0x0D01, define_context(apn), SET)
+        self.ask(0x0D04, activate_context(1, user, password), SET)
+
+    def hang_up(self):
+        if self.dialled:
+            self.link.down()
+            self.ask(0x0D04, activate_context(0), SET)
+            self.show("disconnected")
+
+    def ask(self, command, data=b"", kind=GET):
         self.sequence = self.sequence % 255 + 1
         message = struct.pack("<H2B2BB", len(data) + 7, self.sequence, 0,
-                              command >> 8, command & 0xFF, GET) + data
+                              command >> 8, command & 0xFF, kind) + data
         os.write(self.ipc, frame(CH_IPC, message))
 
     def on_ipc(self, raw):
@@ -131,7 +217,17 @@ class Modem:
             if code != 0x8000:
                 self.show(f"{body[0] << 8 | body[1]:#06x} refused, code {code:#06x}")
             return
+        if command == 0x0D09 and self.dialled:
+            self.link.up(*addresses(body))
+            self.show("connected")
+            return
+        if command == 0x0D10 and len(body) >= 3:
+            self.show(f"connection {body[0]}: status {body[1]}, cause {body[2]}")
+            return
         name, value = decode(command, body)
+        if name == "data":
+            self.registered = body[2]
+            self.dial()
         if name is None:
             self.show(f"message {command:#06x} type {kind}, {len(body)} bytes")
         elif self.state.get(name) != value:
@@ -188,11 +284,23 @@ def run(modem, seconds):
                 modem.ask(command, data)
 
 
+def field(text, size):
+    data = text.encode("ascii")
+    if len(data) > size or not data.isascii():
+        raise ValueError("APN, user or password too long")
+    return data
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--nv", required=True, help="nv_data.bin, on a read-only mount")
     p.add_argument("--seconds", type=float, default=float("inf"))
+    p.add_argument("--connect", metavar="APN", help="connect to the mobile internet")
+    p.add_argument("--user", default="")
+    p.add_argument("--password", default="")
+    p.add_argument("--netns", help="network namespace that holds wwan0")
+    p.add_argument("--roaming", action="store_true", help="connect on a foreign network too")
     a = p.parse_args()
     began = time.monotonic()
 
@@ -206,10 +314,16 @@ def main():
             nv = bytearray(f.read())
         flags = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC
         modem = Modem(os.open(IPC, flags), os.open(RFS, flags), nv, show)
-        run(modem, a.seconds)
+        if a.connect:
+            modem.connect(field(a.connect, 100), field(a.user, 32), field(a.password, 32),
+                          a.roaming, Link(a.netns))
+        try:
+            run(modem, a.seconds)
+        finally:
+            modem.hang_up()
     except KeyboardInterrupt:
         pass
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
         sys.exit(f"wisdom-modemd: {e} (see dmesg)")
     print("\n".join(["", "state:"] + [f"  {k}: {v}" for k, v in modem.state.items()]))
 

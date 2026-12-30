@@ -6,7 +6,8 @@
  * its signature and releases the modem, and the two then agree on the shared
  * memory. The sequence, registers and messages are those of
  * drivers/misc/modem_v1, mcu_ipc and cal-if of Samsung's kernel. Nothing here
- * touches a partition, and there is no packet data yet.
+ * touches a partition. wwan0 carries the packets of the first data connection,
+ * which user space asks for on the message channel.
  *
  * Each open channel passes whole SIPC5 frames, one for each read or write. The
  * modem learns that someone answers it (INIT_END) when all of them are open.
@@ -17,12 +18,14 @@
 #include <linux/arm-smccc.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/if_arp.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kfifo.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/poll.h>
@@ -30,6 +33,7 @@
 #include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include "layout.h"
 
@@ -129,6 +133,12 @@ static const struct {
 	{ "wisdom-modem-rfs0", 3 },
 };
 
+/* Rings with IP packets, by link ID, and the channel of the first connection */
+#define DATA_HIPRIO	7
+#define DATA_NORMAL	8
+#define DATA_CH		10
+#define DATA_QUEUE	64
+
 struct wm;
 struct wm_node {
 	struct wm *wm;
@@ -153,6 +163,9 @@ struct wm {
 	DECLARE_KFIFO(msgs, u32, 16);
 	struct wm_node node[ARRAY_SIZE(wm_nodes)];
 	bool init_end;
+	struct net_device *ndev;
+	struct sk_buff_head tx;
+	struct delayed_work tx_work;
 };
 
 static u32 mbox_read(struct wm *wm, int n)
@@ -278,6 +291,40 @@ static void *ring_slot(struct wm *wm, int id, int dir, u32 n, u32 **size)
 	return wm->ipc + buff + n * wm_channels[id].size;
 }
 
+/* Hand the packets of a data ring to the network stack. */
+static void data_receive(struct wm *wm, int id)
+{
+	struct net_device *ndev = wm->ndev;
+	u32 rp, wp, info, len, *size;
+	struct sk_buff *skb;
+	void *data;
+
+	if (ring_get(wm, id, WM_DL, &rp, &wp))
+		return;
+	rmb();	/* the index before the data */
+	for (; rp != wp; rp = (rp + 1) % wm_channels[id].len[WM_DL]) {
+		data = ring_slot(wm, id, WM_DL, rp, &size);
+		info = READ_ONCE(*size);
+		len = info & 0xffff;
+		skb = NULL;
+		if (info >> 16 == DATA_CH && len && len <= wm_channels[id].size)
+			skb = netdev_alloc_skb(ndev, len);
+		if (!skb) {
+			ndev->stats.rx_dropped++;
+			continue;
+		}
+		skb_put_data(skb, data, len);
+		skb->protocol = htons(skb->data[0] >> 4 == 6 ? ETH_P_IPV6 : ETH_P_IP);
+		skb_reset_mac_header(skb);
+		skb_reset_network_header(skb);
+		ndev->stats.rx_packets++;
+		ndev->stats.rx_bytes += len;
+		netif_rx(skb);
+	}
+	mb();
+	WRITE_ONCE(*ring_index(wm, id, WM_DL, false), wp);
+}
+
 /* Drop what arrives on channels that nobody reads, as the modem would stall. */
 static void drain_unused(struct wm *wm)
 {
@@ -288,7 +335,8 @@ static void drain_unused(struct wm *wm)
 		for (i = 0; i < ARRAY_SIZE(wm->node); i++)
 			if (wm->node[i].id == id)
 				break;
-		if (i == ARRAY_SIZE(wm->node) && !ring_get(wm, id, WM_DL, &rp, &wp))
+		if (id != DATA_HIPRIO && id != DATA_NORMAL &&
+		    i == ARRAY_SIZE(wm->node) && !ring_get(wm, id, WM_DL, &rp, &wp))
 			WRITE_ONCE(*ring_index(wm, id, WM_DL, false), wp);
 	}
 }
@@ -343,8 +391,11 @@ static irqreturn_t mbox_thread(int irq, void *data)
 	while (kfifo_get(&wm->msgs, &msg))
 		if ((msg & (MSG_VALID | MSG_CMD)) == (MSG_VALID | MSG_CMD))
 			handle_cmd(wm, msg & MSG_CMD_MASK);
-	if (READ_ONCE(wm->state) == ONLINE)
+	if (READ_ONCE(wm->state) == ONLINE) {
+		data_receive(wm, DATA_HIPRIO);
+		data_receive(wm, DATA_NORMAL);
 		drain_unused(wm);
+	}
 	wake_up_all(&wm->wait);
 	return IRQ_HANDLED;
 }
@@ -666,14 +717,14 @@ static int wm_init_end(struct wm *wm)
 	return 0;
 }
 
-static struct wm_node *to_node(struct file *file)
+static struct wm_node *node_of(struct file *file)
 {
 	return container_of(file->private_data, struct wm_node, misc);
 }
 
 static int node_open(struct inode *inode, struct file *file)
 {
-	struct wm_node *node = to_node(file);
+	struct wm_node *node = node_of(file);
 	struct wm *wm = node->wm;
 	int i, ret = 0;
 
@@ -695,7 +746,7 @@ static int node_open(struct inode *inode, struct file *file)
 
 static int node_release(struct inode *inode, struct file *file)
 {
-	struct wm_node *node = to_node(file);
+	struct wm_node *node = node_of(file);
 
 	guard(mutex)(&node->wm->lock);
 	node->open = false;
@@ -713,7 +764,7 @@ static bool node_readable(struct wm_node *node)
 
 static ssize_t node_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
 {
-	struct wm_node *node = to_node(file);
+	struct wm_node *node = node_of(file);
 	struct wm *wm = node->wm;
 	u32 rp, wp, len, *size;
 	void *data;
@@ -749,7 +800,7 @@ static ssize_t node_read(struct file *file, char __user *buf, size_t count, loff
 
 static ssize_t node_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
 {
-	struct wm_node *node = to_node(file);
+	struct wm_node *node = node_of(file);
 	const struct wm_channel *c = &wm_channels[node->id];
 	struct wm *wm = node->wm;
 	u32 rp, wp, *size;
@@ -792,7 +843,7 @@ out:
 
 static __poll_t node_poll(struct file *file, poll_table *table)
 {
-	struct wm_node *node = to_node(file);
+	struct wm_node *node = node_of(file);
 
 	poll_wait(file, &node->wm->wait, table);
 	if (READ_ONCE(node->wm->state) != ONLINE)
@@ -809,6 +860,112 @@ static const struct file_operations node_fops = {
 	.write = node_write,
 	.poll = node_poll,
 };
+
+/* Sending to the modem sleeps, so packets go through a queue. */
+static netdev_tx_t data_xmit(struct sk_buff *skb, struct net_device *ndev)
+{
+	struct wm *wm = *(struct wm **)netdev_priv(ndev);
+
+	if (READ_ONCE(wm->state) != ONLINE || skb->len > wm_channels[DATA_NORMAL].size) {
+		ndev->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	skb_queue_tail(&wm->tx, skb);
+	if (skb_queue_len(&wm->tx) >= DATA_QUEUE)
+		netif_stop_queue(ndev);
+	mod_delayed_work(system_wq, &wm->tx_work, 0);
+	return NETDEV_TX_OK;
+}
+
+static void data_tx_work(struct work_struct *work)
+{
+	struct wm *wm = container_of(work, struct wm, tx_work.work);
+	u32 qlen = wm_channels[DATA_NORMAL].len[WM_UL], rp, wp, *size;
+	struct net_device *ndev = wm->ndev;
+	struct sk_buff *skb;
+	bool sent = false;
+	void *data;
+
+	if (READ_ONCE(wm->state) != ONLINE ||
+	    ring_get(wm, DATA_NORMAL, WM_UL, &rp, &wp)) {
+		skb_queue_purge(&wm->tx);
+		return;
+	}
+	while ((wp + 1) % qlen != rp && (skb = skb_dequeue(&wm->tx))) {
+		data = ring_slot(wm, DATA_NORMAL, WM_UL, wp, &size);
+		skb_copy_bits(skb, 0, data, skb->len);
+		*size = skb->len | DATA_CH << 16;
+		wp = (wp + 1) % qlen;
+		ndev->stats.tx_packets++;
+		ndev->stats.tx_bytes += skb->len;
+		dev_consume_skb_any(skb);
+		sent = true;
+	}
+	if (sent) {
+		mb();
+		WRITE_ONCE(*ring_index(wm, DATA_NORMAL, WM_UL, true), wp);
+		send_msg(wm, MSG_SEND);
+	}
+	if (!skb_queue_empty(&wm->tx))
+		mod_delayed_work(system_wq, &wm->tx_work, msecs_to_jiffies(2));
+	if (netif_queue_stopped(ndev) && skb_queue_len(&wm->tx) < DATA_QUEUE / 2)
+		netif_wake_queue(ndev);
+}
+
+static int data_open(struct net_device *ndev)
+{
+	struct wm *wm = *(struct wm **)netdev_priv(ndev);
+
+	if (READ_ONCE(wm->state) != ONLINE)
+		return -ENODEV;
+	netif_start_queue(ndev);
+	return 0;
+}
+
+static int data_stop(struct net_device *ndev)
+{
+	struct wm *wm = *(struct wm **)netdev_priv(ndev);
+
+	netif_stop_queue(ndev);
+	cancel_delayed_work_sync(&wm->tx_work);
+	skb_queue_purge(&wm->tx);
+	return 0;
+}
+
+static const struct net_device_ops data_ops = {
+	.ndo_open = data_open,
+	.ndo_stop = data_stop,
+	.ndo_start_xmit = data_xmit,
+};
+
+static void data_setup(struct net_device *ndev)
+{
+	ndev->netdev_ops = &data_ops;
+	ndev->type = ARPHRD_RAWIP;
+	ndev->flags = IFF_POINTOPOINT | IFF_NOARP;
+	ndev->mtu = ETH_DATA_LEN;
+	ndev->min_mtu = ETH_MIN_MTU;
+	ndev->max_mtu = ETH_DATA_LEN;
+	ndev->tx_queue_len = 100;
+}
+
+static int data_register(struct wm *wm)
+{
+	int ret;
+
+	skb_queue_head_init(&wm->tx);
+	INIT_DELAYED_WORK(&wm->tx_work, data_tx_work);
+	wm->ndev = alloc_netdev(sizeof(struct wm *), "wwan%d", NET_NAME_ENUM, data_setup);
+	if (!wm->ndev)
+		return -ENOMEM;
+	*(struct wm **)netdev_priv(wm->ndev) = wm;
+	SET_NETDEV_DEV(wm->ndev, wm->dev);
+	ret = register_netdev(wm->ndev);
+	if (ret)
+		free_netdev(wm->ndev);
+	return ret;
+}
 
 static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -877,6 +1034,9 @@ static int wm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = data_register(wm);
+	if (ret)
+		return ret;
 	wm->misc.minor = MISC_DYNAMIC_MINOR;
 	wm->misc.name = "wisdom-modem";
 	wm->misc.fops = &wm_fops;
@@ -884,7 +1044,7 @@ static int wm_probe(struct platform_device *pdev)
 	wm->misc.parent = dev;
 	ret = misc_register(&wm->misc);
 	if (ret)
-		return ret;
+		goto net;
 	for (i = 0; i < ARRAY_SIZE(wm->node); i++) {
 		struct wm_node *node = &wm->node[i];
 
@@ -906,6 +1066,9 @@ unregister:
 	while (i--)
 		misc_deregister(&wm->node[i].misc);
 	misc_deregister(&wm->misc);
+net:
+	unregister_netdev(wm->ndev);
+	free_netdev(wm->ndev);
 	return ret;
 }
 
@@ -917,6 +1080,8 @@ static void wm_remove(struct platform_device *pdev)
 	for (i = 0; i < ARRAY_SIZE(wm->node); i++)
 		misc_deregister(&wm->node[i].misc);
 	misc_deregister(&wm->misc);
+	unregister_netdev(wm->ndev);
+	free_netdev(wm->ndev);
 }
 
 /* As Samsung's reboot notifier does */

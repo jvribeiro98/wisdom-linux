@@ -62,6 +62,54 @@ class Modemd(unittest.TestCase):
             self.modem.ask(command, data)
         self.assertEqual({d[10] for _, d in self.sent}, {md.GET})
 
+    def test_connection(self):
+        calls = []
+
+        class Link:
+            def up(self, ip, dns):
+                calls.append(("up", str(ip), [str(n) for n in dns]))
+
+            def down(self):
+                calls.append(("down",))
+
+        def tell(command, body):
+            self.modem.on_ipc(md.frame(md.CH_IPC, struct.pack(
+                "<H5B", 7 + len(body), 1, 0, command >> 8, command & 255, 3) + body))
+
+        self.modem.connect(b"example", b"", b"", False, Link())
+        tell(0x0805, hexa("040203000000000000000000"))      # voice
+        tell(0x0805, hexa("040303000000000000000000"))      # data, searching
+        self.assertEqual(self.sent, [])
+        for _ in range(2):                                  # dials only once
+            tell(0x0805, hexa("040302000000000000000000"))
+        self.assertEqual([d[8:11] for _, d in self.sent],
+                         [b"\x0d\x14\x03", b"\x0d\x01\x03", b"\x0d\x04\x03"])
+        # sizes of libsamsung-ipc
+        self.assertEqual([len(d) - 11 for _, d in self.sent], [194, 127, 103])
+        self.assertEqual(self.sent[1][1][11:22], b"\x01\x01\x02example\0")
+        tell(0x0D09, bytes([1, 0, 0, 192, 0, 2, 7, 192, 0, 2, 53, 0, 0, 0, 0]) + bytes(12))
+        self.modem.hang_up()
+        self.assertEqual(calls, [("up", "192.0.2.7", ["192.0.2.53"]), ("down",)])
+        self.assertEqual(self.sent[-1][1][8:13], b"\x0d\x04\x03\x00\x01")
+        self.assertNotIn("192.0.2.7", "".join(self.lines))
+
+    def test_no_connection(self):
+        self.modem.registered = 6
+        self.modem.dial()                                   # not asked to
+        self.modem.connect(b"example", b"", b"", False, None)
+        with self.assertRaises(ValueError):                 # roaming costs money
+            self.modem.dial()
+        self.assertEqual(self.sent, [])
+        for bad in (b"", bytes(27), bytes([1, 0, 5]) + bytes(24), bytes([1]) + bytes(26)):
+            with self.assertRaises(ValueError):
+                md.addresses(bad)
+
+    def test_login(self):
+        data = md.activate_context(1, b"me", b"word")
+        self.assertEqual((data[4], data[6:8], data[38:42], data[-1]), (0x13, b"me", b"word", 1))
+        profile = md.attach_profile(b"apn", b"me", b"word")
+        self.assertEqual((profile[127:129], profile[159:163], profile[191]), (b"me", b"word", 1))
+
     def test_nothing_private(self):
         secret = b"123456789012345"
         for group, index in ((0x0A, 3), (0x0A, 1), (0x05, 5), (0x08, 6), (0x08, 0x0C)):
